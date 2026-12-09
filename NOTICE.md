@@ -46,5 +46,5 @@ AlphaFit's memory planning (`LPAF_MODE=fast`, the default) runs the unmodified A
 when it fits. With `LPAF_STOCK_STAGES=trunk,cond,diffusion,heads`, every stage runs original
 AlphaFold 3 code.
 
-All other files are unchanged from AlphaFold 3 commit `6207434`. The git history of this repository
-contains Google DeepMind's published history up to that commit, followed by our commits.
+All other files are unchanged from AlphaFold 3 commit `6207434`. The first commit of this
+repository is that AlphaFold 3 source code, unmodified; the later commits contain our changes.
