@@ -1,262 +1,364 @@
-![header](docs/header.jpg)
+# AlphaFit
 
-# AlphaFold 3
+**Memory-adaptive inference for AlphaFold 3.**
 
-This package provides an implementation of the inference pipeline of AlphaFold
-3. See below for how to access the model parameters. You may only use AlphaFold
-3 model parameters if received directly from Google. Use is subject to these
-[terms of use](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md).
+AlphaFit is a drop-in modification of the official [AlphaFold 3](https://github.com/google-deepmind/alphafold3)
+inference code. Before each prediction it measures the GPU memory that is available, compiles
+AlphaFold 3 in stages, reads each stage's memory requirement from the XLA compiler, and restructures only
+as much of the computation as needed to fit. The model, its weights, the input features, the random seeds
+and the sampling procedure are unchanged.
 
-Any publication that discloses findings arising from using this source code, the
-model parameters or outputs produced by those should [cite](#citing-this-work)
-the
-[Accurate structure prediction of biomolecular interactions with AlphaFold 3](https://doi.org/10.1038/s41586-024-07487-w)
-paper.
+| GPU | Original AlphaFold 3 | AlphaFit |
+| --- | --- | --- |
+| 8 GB | 1,152 tokens | 2,944 tokens |
+| 16 GB | 2,048 tokens | 4,736 tokens |
+| NVIDIA A30, 24 GB | 2,560 tokens | 5,376 tokens |
+| NVIDIA A100, 40 GB | 3,072 tokens | 7,424 tokens |
+| NVIDIA H200, 141 GB | 7,168 tokens | 14,848 tokens |
 
-Please also refer to the Supplementary Information for a detailed description of
-the method.
+*Largest benchmark input (padded tokens) that ran on the GPU alone, without unified memory (8 and 16 GB:
+an A30 with memory held back).
+Predictions agree closely with those of original AlphaFold 3: matched models had median TM-scores of 0.993–0.999,
+higher than between AlphaFold 3's own seeds (see the [paper](#citing-alphafit)).*
 
-AlphaFold 3 is also available at
-[alphafoldserver.com](https://alphafoldserver.com) for non-commercial use,
-though with a more limited set of ligands and covalent modifications.
+> [!IMPORTANT]
+> **AlphaFit does not include the AlphaFold 3 model parameters, and cannot be used without them.**
+> You must request the parameters from Google DeepMind and accept their terms of use first (see
+> [Step 1](#step-1-obtain-the-alphafold-3-model-parameters-from-google-deepmind)).
+>
+> AlphaFit is an independent academic project. It is not an official Google product and is not
+> affiliated with or endorsed by Google DeepMind or Isomorphic Labs.
 
-If you have any questions, please contact the AlphaFold team at
-[alphafold@google.com](mailto:alphafold@google.com).
+---
 
-## Obtaining Model Parameters
+## Contents
 
-This repository contains all necessary code for AlphaFold 3 inference. To
-request access to the AlphaFold 3 model parameters, please complete
-[this form](https://forms.gle/svvpY4u2jsHEwWYS6). Access will be granted at
-Google DeepMind’s sole discretion. We will aim to respond to requests within 2–3
-business days. You may only use AlphaFold 3 model parameters if received
-directly from Google. Use is subject to these
-[terms of use](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md).
+- [Before you start: licence and permissions](#before-you-start-licence-and-permissions)
+- [Requirements](#requirements)
+- [Installation](#installation)
+  - [Step 1: Obtain the AlphaFold 3 model parameters from Google DeepMind](#step-1-obtain-the-alphafold-3-model-parameters-from-google-deepmind)
+  - [Step 2: Install AlphaFit](#step-2-install-alphafit)
+  - [Step 3: Download the genetic databases](#step-3-download-the-genetic-databases)
+  - [Step 4: Test the installation](#step-4-test-the-installation)
+- [Running AlphaFit](#running-alphafit)
+- [Run modes and options](#run-modes-and-options)
+- [How it works](#how-it-works)
+- [Citing AlphaFit](#citing-alphafit)
+- [Licence](#licence)
 
-## Installation and Running Your First Prediction
+---
 
-See the [installation documentation](docs/installation.md).
+## Before you start: licence and permissions
 
-Once you have installed AlphaFold 3, you can test your setup using e.g. the
-following input JSON file named `fold_input.json`:
+AlphaFit consists of two parts with different terms:
+
+1. **The source code in this repository** is a modified version of the AlphaFold 3 source code and is
+   licensed under [CC BY-NC-SA 4.0](LICENSE), the licence of the AlphaFold 3 code. You may use, share
+   and adapt it for **non-commercial purposes only**, with attribution and under the same licence.
+   The changes we made are listed in [NOTICE.md](NOTICE.md).
+2. **The AlphaFold 3 model parameters (weights)** are **not** part of this repository and are **not**
+   covered by its licence. They are available only from Google DeepMind, at its discretion, under the
+   [AlphaFold 3 Model Parameters Terms of Use](WEIGHTS_TERMS_OF_USE.md) and the
+   [Prohibited Use Policy](WEIGHTS_PROHIBITED_USE_POLICY.md). In short:
+   - the parameters and their outputs may be used **only for non-commercial research by, or on behalf
+     of, non-commercial organisations** (universities, non-profit research institutes, government
+     bodies);
+   - you **must not share or publish the parameters**, except within your own organisation;
+   - you **must not use outputs to train** structure-prediction models similar to AlphaFold 3;
+   - outputs may be published and shared under the
+     [AlphaFold 3 Output Terms of Use](OUTPUT_TERMS_OF_USE.md).
+
+Please read the full terms; this summary is not legal advice. Nothing in AlphaFit changes them, and
+predictions made with AlphaFit are AlphaFold 3 outputs.
+
+---
+
+## Requirements
+
+| Component | Requirement |
+| --- | --- |
+| Operating system | Linux (tested on Rocky Linux 8.10; AlphaFold 3 is documented for Ubuntu 22.04) |
+| GPU | NVIDIA GPU with compute capability 8.0 or higher (Ampere or newer). Tested on A30, A100 40 GB and H200, and with memory limited to 8 and 16 GB. |
+| CUDA | NVIDIA driver supporting CUDA 12.6 |
+| Host memory | at least 64 GB RAM; 128 GB or more for inputs above about 8,000 tokens (AlphaFit moves some arrays to host memory) |
+| Disk | about 630 GB for the genetic databases (SSD recommended), plus space for the model parameters and outputs |
+| Software | Python 3.11 and Conda (or Docker / Apptainer), HMMER 3.4 for the genetic search |
+
+The genetic search (MSA construction) runs on the CPU and does not need a GPU. It can run on a
+different machine from the inference step.
+
+---
+
+## Installation
+
+### Step 1: Obtain the AlphaFold 3 model parameters from Google DeepMind
+
+1. Read the [AlphaFold 3 Model Parameters Terms of Use](WEIGHTS_TERMS_OF_USE.md).
+2. Request access with Google DeepMind's form:
+   **https://forms.gle/svvpY4u2jsHEwWYS6**
+   Access is granted at Google DeepMind's sole discretion; they aim to respond within 2–3 business days.
+3. When access is granted, download the parameter file (`af3.bin.zst`) and place it in a directory of
+   your choice, referred to below as `<MODEL_DIR>`. You may only use parameters received directly
+   from Google.
+
+Do not upload the parameters to shared or public locations (including public cloud buckets or
+container registries).
+
+### Step 2: Install AlphaFit
+
+AlphaFit installs exactly like AlphaFold 3. Choose one option.
+
+#### Option A: Conda environment (the configuration we tested)
+
+```bash
+git clone https://github.com/hemmati-mo/AlphaFit.git
+cd AlphaFit
+
+conda create -y -n alphafit -c conda-forge --override-channels \
+    python=3.11 gcc_linux-64=12 gxx_linux-64=12 "cmake>=3.28" ninja zlib git
+conda activate alphafit
+
+pip install -r dev-requirements.txt   # pinned versions (JAX 0.4.34, Triton, etc.)
+pip install --no-deps .               # builds the C++ extension
+build_data                            # builds the chemical component data
+```
+
+Then install HMMER 3.4 (needed only for the genetic search) as described in AlphaFold 3's
+[installation guide](docs/installation.md), and make sure `jackhmmer`, `nhmmer`, `hmmalign`,
+`hmmsearch` and `hmmbuild` are on your `PATH`.
+
+#### Option B: Docker
+
+```bash
+git clone https://github.com/hemmati-mo/AlphaFit.git
+cd AlphaFit
+docker build -t alphafit -f docker/Dockerfile .
+```
+
+The Dockerfile is AlphaFold 3's, with the memory settings AlphaFit needs (no preallocation, platform
+allocator, `LPAF_MODE=fast`). Follow AlphaFold 3's [installation guide](docs/installation.md) for
+installing Docker and the NVIDIA container toolkit.
+
+#### Option C: Apptainer / Singularity (HPC clusters)
+
+Build the Docker image (Option B) and convert it, as described in AlphaFold 3's
+[installation guide](docs/installation.md#running-using-singularity-instead-of-docker):
+
+```bash
+docker save alphafit -o alphafit.tar
+apptainer build alphafit.sif docker-archive://alphafit.tar
+```
+
+### Step 3: Download the genetic databases
+
+```bash
+./fetch_databases.sh <DB_DIR>
+```
+
+The download is about 252 GB (630 GB unpacked). If AlphaFold 3 is already installed on your system,
+you can point AlphaFit at the same `<DB_DIR>`; AlphaFit uses the same databases.
+
+### Step 4: Test the installation
+
+```bash
+conda activate alphafit
+python -c "import alphafold3, jax; print('alphafold3 OK; JAX', jax.__version__, jax.devices())"
+```
+
+The output should list your GPU (for example `[CudaDevice(id=0)]`). Then run the example in
+[Running AlphaFit](#running-alphafit).
+
+---
+
+## Running AlphaFit
+
+AlphaFit uses the same command line, input JSON format and output format as AlphaFold 3
+(see [docs/input.md](docs/input.md) and [docs/output.md](docs/output.md)). AlphaFit's memory planning (`LPAF_MODE=fast`) is on by default.
+
+Example input `fold_input.json` (a homodimer):
 
 ```json
 {
-  "name": "2PV7",
+  "name": "example_dimer",
   "sequences": [
-    {
-      "protein": {
-        "id": ["A", "B"],
-        "sequence": "GMRESYANENQFGFKTINSDIHKIVIVGGYGKLGGLFARYLRASGYPISILDREDWAVAESILANADVVIVSVPINLTLETIERLKPYLTENMLLADLTSVKREPLAKMLEVHTGAVLGLHPMFGADIASMAKQVVVRCDGRFPERYEWLLEQIQIWGAKIYQTNATEHDHNMTYIQALRHFSTFANGLHLSKQPINLANLLALSSPIYRLELAMIGRLFAQDAELYADIIMDKSENLAVIETLKQTYDEALTFFENNDRQGFIDAFHKVRDWFGDYSEQFLKESRQLLQQANDLKQG"
-      }
-    }
+    {"protein": {"id": ["A", "B"], "sequence": "MKTAYIAKQRQISFVKSHFSRQ..."}}
   ],
-  "modelSeeds": [1],
+  "modelSeeds": [1, 2],
   "dialect": "alphafold3",
   "version": 1
 }
 ```
 
-You can then run AlphaFold 3 using the following command:
+Run the full pipeline (genetic search + inference):
 
+```bash
+export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
+
+python run_alphafold.py \
+    --json_path=fold_input.json \
+    --model_dir=<MODEL_DIR> \
+    --db_dir=<DB_DIR> \
+    --output_dir=<OUTPUT_DIR>
 ```
-docker run -it \
-    --volume $HOME/af_input:/root/af_input \
-    --volume $HOME/af_output:/root/af_output \
-    --volume <MODEL_PARAMETERS_DIR>:/root/models \
-    --volume <DATABASES_DIR>:/root/public_databases \
-    --gpus all \
-    alphafold3 \
+
+With Docker:
+
+```bash
+docker run -it --gpus all \
+    --volume $PWD:/root/af_input \
+    --volume <OUTPUT_DIR>:/root/af_output \
+    --volume <MODEL_DIR>:/root/models \
+    --volume <DB_DIR>:/root/public_databases \
+    alphafit \
     python run_alphafold.py \
     --json_path=/root/af_input/fold_input.json \
     --model_dir=/root/models \
     --output_dir=/root/af_output
 ```
 
-There are various flags that you can pass to the `run_alphafold.py` command, to
-list them all run `python run_alphafold.py --help`. Two fundamental flags that
-control which parts AlphaFold 3 will run are:
+### Recommended: run the genetic search and inference separately
 
-*   `--run_data_pipeline` (defaults to `true`): whether to run the data
-    pipeline, i.e. genetic and template search. This part is CPU-only, time
-    consuming and could be run on a machine without a GPU.
-*   `--run_inference` (defaults to `true`): whether to run the inference. This
-    part requires a GPU.
+The genetic search needs CPUs and RAM but no GPU; inference needs the GPU. On a cluster, run them as
+two jobs:
 
-## AlphaFold 3 Input
+```bash
+# 1. Genetic search (CPU node). Writes <OUTPUT_DIR>/<name>/<name>_data.json
+python run_alphafold.py --json_path=fold_input.json --db_dir=<DB_DIR> \
+    --output_dir=<OUTPUT_DIR> --norun_inference
 
-See the [input documentation](docs/input.md).
+# 2. Inference (GPU node), using the features from step 1
+XLA_FLAGS="--xla_gpu_enable_triton_gemm=false" \
+python run_alphafold.py --json_path=<OUTPUT_DIR>/example_dimer/example_dimer_data.json \
+    --model_dir=<MODEL_DIR> --output_dir=<OUTPUT_DIR> --norun_data_pipeline
+```
 
-## AlphaFold 3 Output
+### What to expect in the log
 
-See the [output documentation](docs/output.md).
+```
+LPAF mode: fast
+LPAF plan budget: 14.48 GiB usable (driver free 13.90 of ... GiB + live; ...)
+LPAF auto: 4480 tokens; stock program skipped (prefer=stock, estimate >= 46.73 GiB of 14.48 GiB)
+LPAF plan stage diffusion        level 0: needs  18.23 GiB ... too big
+LPAF plan stage diffusion        level 1: needs  15.18 GiB ... too big
+LPAF plan stage diffusion        level 2: needs  13.53 GiB ... fits
+```
 
-## Performance
+- If the input fits as it is, the log says `... -> stock` and the unmodified AlphaFold 3 program runs;
+  if it clearly cannot fit, the unmodified program is skipped, as above.
+- Otherwise AlphaFit shows, for each stage, the memory needed at each level and the level it chose.
+- A line `LPAF plan WARNING: ... does not fit at any level` means AlphaFit falls back to streaming or
+  host memory for that stage; the run continues. If the GPU still runs out of memory
+  (`RESOURCE_EXHAUSTED`), the input is above the limit of your GPU.
 
-See the [performance documentation](docs/performance.md).
+Planning compiles each stage once per seed, which adds a few minutes to large inputs.
 
-## Known Issues
+---
 
-Known issues are documented in the
-[known issues documentation](docs/known_issues.md).
+## Run modes and options
 
-Please
-[create an issue](https://github.com/google-deepmind/alphafold3/issues/new/choose)
-if it is not already listed in [Known Issues](docs/known_issues.md) or in the
-[issues tracker](https://github.com/google-deepmind/alphafold3/issues).
+| Variable | Values | Meaning |
+| --- | --- | --- |
+| `LPAF_MODE` | `fast` (default) | Run the unmodified program if it fits; otherwise the memory-adaptive path. Outputs are equivalent to AlphaFold 3 (within the differences seen between GPU types), not bit-identical. |
+| `LPAF_MEM_MARGIN_GIB` | number | Safety margin left free on the GPU (default 0.25 GiB + 3% of the GPU memory available to AlphaFit). Increase it if another process on the same GPU grows during a run. |
+| `LPAF_AUTO_MAX_LEVEL` | 0–5 | Highest blocking level the planner may use (default 5). |
+| `LPAF_AUTO_PREFER` | `stock` (default), `patched` | `patched` skips the unmodified program even when it fits (used for benchmarking). |
+| `LPAF_STOCK_STAGES` | comma list of `trunk`, `cond`, `diffusion`, `heads` | Run these stages with AlphaFold 3's original code (no memory saving); the other stages keep AlphaFit's. Default: none. See [Switching stages off](#switching-alphafit-off-for-individual-stages). |
+| `LPAF_FORCE_LEVEL` | 0–5 | Lowest blocking level the planner may use (default 0). For testing only: higher levels use smaller blocks and are slower. |
 
-## Citing This Work
+### Switching AlphaFit off for individual stages
 
-Any publication that discloses findings arising from using this source code, the
-model parameters or outputs produced by those should cite:
+On the memory-adaptive path, inference runs as four stages: the **trunk** (MSA, templates and the
+48 Pairformer blocks), **cond** (the diffusion conditioning, computed once), **diffusion** (the
+200 denoising steps) and the confidence **heads**. A stage cannot be skipped, but each can run
+AlphaFold 3's original code instead of AlphaFit's memory-saving code:
+
+```bash
+# Trunk and heads as in AlphaFold 3; conditioning and sampling with AlphaFit:
+LPAF_STOCK_STAGES=trunk,heads python run_alphafold.py --json_path=... --output_dir=... --model_dir=...
+```
+
+- A stage switched off needs its original memory, so inputs above that stage's original limit can
+  run out of GPU memory in that stage. In original AlphaFold 3 the trunk, the heads and
+  conditioning + sampling need similar memory, so the full gain in input size needs all stages on.
+- With `cond` off, the conditioning is computed inside the sampling stage, as in AlphaFold 3, and
+  the trunk pair stays on the GPU during sampling.
+- With all four stages listed, the output is bit-identical to AlphaFold 3. Only the trunk's block-wise
+  updates change predictions noticeably (by about as much as AlphaFold 3 varies between GPU
+  types); `cond` and smaller sampling blocks change only the last bits, and `heads` changes only the
+  confidence values slightly. Details are in the paper's Supplementary Information.
+- Inputs that fit run the unmodified AlphaFold 3 program regardless of this setting. Add
+  `LPAF_AUTO_PREFER=patched` to apply it to small inputs as well (testing).
+
+All AlphaFold 3 flags (`--num_diffusion_samples`, `--num_recycles`, `--buckets`, `--gpu_device`,
+`--jax_compilation_cache_dir`, ...) work as in AlphaFold 3. Other `LPAF_*` variables in
+`src/alphafold3/model/lpaf.py` are for development and are set automatically in `fast` mode.
+
+---
+
+## How it works
+
+Original AlphaFold 3 compiles the whole prediction into one XLA program, which holds several
+`[N, N, 128]` pair tensors at once; its memory grows with the square of the number of tokens N.
+In `fast` mode AlphaFit:
+
+1. **Measures the budget**: free GPU memory reported by the driver, plus memory JAX already holds,
+   minus a margin. If XLA's memory analysis of the unmodified program fits, that program runs.
+2. **Splits inference into stages** (trunk, diffusion conditioning, diffusion sampling, confidence
+   heads) compiled separately; the trunk pair waits in host memory during diffusion.
+3. **Restructures memory-heavy operations without changing their arithmetic**: in-place residual
+   updates over row blocks, block-wise triangle multiplication, query-chunked attention, diffusion
+   conditioning computed once before the 200 denoising steps, and the pair carried in bfloat16.
+4. **Compiles each stage at the coarsest level that fits** (levels 0–5 halve block sizes and process
+   diffusion samples in groups of 2, then 1), checking each candidate with XLA's memory analysis.
+   If no level fits, the trunk runs layer by layer, each sub-step updating the pair in place.
+
+Each output element is computed with the same formula as in AlphaFold 3; only the order of
+floating-point operations changes. Details and measurements are in the [paper](#citing-alphafit).
+
+---
+
+## Citing AlphaFit
+
+If you use AlphaFit, please cite our paper and the AlphaFold 3 paper (required by the AlphaFold 3
+terms):
 
 ```bibtex
-@article{Abramson2024,
-  author  = {Abramson, Josh and Adler, Jonas and Dunger, Jack and Evans, Richard and Green, Tim and Pritzel, Alexander and Ronneberger, Olaf and Willmore, Lindsay and Ballard, Andrew J. and Bambrick, Joshua and Bodenstein, Sebastian W. and Evans, David A. and Hung, Chia-Chun and O’Neill, Michael and Reiman, David and Tunyasuvunakool, Kathryn and Wu, Zachary and Žemgulytė, Akvilė and Arvaniti, Eirini and Beattie, Charles and Bertolli, Ottavia and Bridgland, Alex and Cherepanov, Alexey and Congreve, Miles and Cowen-Rivers, Alexander I. and Cowie, Andrew and Figurnov, Michael and Fuchs, Fabian B. and Gladman, Hannah and Jain, Rishub and Khan, Yousuf A. and Low, Caroline M. R. and Perlin, Kuba and Potapenko, Anna and Savy, Pascal and Singh, Sukhdeep and Stecula, Adrian and Thillaisundaram, Ashok and Tong, Catherine and Yakneen, Sergei and Zhong, Ellen D. and Zielinski, Michal and Žídek, Augustin and Bapst, Victor and Kohli, Pushmeet and Jaderberg, Max and Hassabis, Demis and Jumper, John M.},
+@misc{hemmati2026alphafit,
+  title   = {{AlphaFit}: Memory-efficient {AlphaFold} 3 for long proteins and complexes on small {GPUs}},
+  author  = {Hemmati, Mohammad and Zarringhalam, Kourosh},
+  year    = {2026},
+  note    = {Manuscript in preparation}
+}
+
+@article{abramson2024alphafold3,
+  title   = {Accurate structure prediction of biomolecular interactions with {AlphaFold} 3},
+  author  = {Abramson, Josh and others},
   journal = {Nature},
-  title   = {Accurate structure prediction of biomolecular interactions with AlphaFold 3},
-  year    = {2024},
   volume  = {630},
-  number  = {8016},
-  pages   = {493–-500},
+  pages   = {493--500},
+  year    = {2024},
   doi     = {10.1038/s41586-024-07487-w}
 }
 ```
 
-## Acknowledgements
+---
 
-AlphaFold 3's release was made possible by the invaluable contributions of the
-following people:
+## Licence
 
-Andrew Cowie, Bella Hansen, Charlie Beattie, Chris Jones, Grace Margand,
-Jacob Kelly, James Spencer, Josh Abramson, Kathryn Tunyasuvunakool, Kuba Perlin,
-Lindsay Willmore, Max Bileschi, Molly Beck, Oleg Kovalevskiy,
-Sebastian Bodenstein, Sukhdeep Singh, Tim Green, Toby Sargeant, Uchechi Okereke,
-Yotam Doron, and Augustin Žídek (engineering lead).
+- **Source code**: [CC BY-NC-SA 4.0](LICENSE). This repository is a modified version of the
+  AlphaFold 3 source code © Google DeepMind; modifications © 2026 Mohammad Hemmati and Kourosh
+  Zarringhalam, listed in [NOTICE.md](NOTICE.md). The original AlphaFold 3 README is in
+  [docs/alphafold3_README.md](docs/alphafold3_README.md).
+- **AlphaFold 3 model parameters**: not included; available from Google DeepMind under the
+  [AlphaFold 3 Model Parameters Terms of Use](WEIGHTS_TERMS_OF_USE.md) and
+  [Prohibited Use Policy](WEIGHTS_PROHIBITED_USE_POLICY.md).
+- **Outputs**: subject to the [AlphaFold 3 Output Terms of Use](OUTPUT_TERMS_OF_USE.md).
+- **Third-party software and databases**: see the third-party section of the
+  [AlphaFold 3 README](docs/alphafold3_README.md#third-party-software).
 
-We also extend our gratitude to our collaborators at Google and Isomorphic Labs.
+## Contact
 
-AlphaFold 3 uses the following separate libraries and packages:
+Mohammad Hemmati and Kourosh Zarringhalam, University of Massachusetts Boston.
 
-*   [abseil-cpp](https://github.com/abseil/abseil-cpp) and
-    [abseil-py](https://github.com/abseil/abseil-py)
-*   [Chex](https://github.com/deepmind/chex)
-*   [Docker](https://www.docker.com)
-*   [DSSP](https://github.com/PDB-REDO/dssp)
-*   [HMMER Suite](https://github.com/EddyRivasLab/hmmer)
-*   [Haiku](https://github.com/deepmind/dm-haiku)
-*   [JAX](https://github.com/jax-ml/jax/)
-*   [jax-triton](https://github.com/jax-ml/jax-triton)
-*   [jaxtyping](https://github.com/patrick-kidger/jaxtyping)
-*   [libcifpp](https://github.com/pdb-redo/libcifpp)
-*   [NumPy](https://github.com/numpy/numpy)
-*   [pybind11](https://github.com/pybind/pybind11) and
-    [pybind11_abseil](https://github.com/pybind/pybind11_abseil)
-*   [RDKit](https://github.com/rdkit/rdkit)
-*   [Tree](https://github.com/deepmind/tree)
-*   [Triton](https://github.com/triton-lang/triton)
-*   [tqdm](https://github.com/tqdm/tqdm)
-
-We thank all their contributors and maintainers!
-
-## Get in Touch
-
-If you have any questions not covered in this overview, please contact the
-AlphaFold team at alphafold@google.com.
-
-We would love to hear your feedback and understand how AlphaFold 3 has been
-useful in your research. Share your stories with us at
-[alphafold@google.com](mailto:alphafold@google.com).
-
-## Licence and Disclaimer
-
-This is not an officially supported Google product.
-
-Copyright 2024 DeepMind Technologies Limited.
-
-### AlphaFold 3 Source Code and Model Parameters
-
-The AlphaFold 3 source code is licensed under the Creative Commons
-Attribution-Non-Commercial ShareAlike International License, Version 4.0
-(CC-BY-NC-SA 4.0) (the "License"); you may not use this file except in
-compliance with the License. You may obtain a copy of the License at
-[https://github.com/google-deepmind/alphafold3/blob/main/LICENSE](https://github.com/google-deepmind/alphafold3/blob/main/LICENSE).
-
-The AlphaFold 3 model parameters are made available under the
-[AlphaFold 3 Model Parameters Terms of Use](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md)
-(the "Terms"); you may not use these except in compliance with the Terms. You
-may obtain a copy of the Terms at
-[https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md).
-
-Unless required by applicable law, AlphaFold 3 and its output are distributed on
-an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
-or implied. You are solely responsible for determining the appropriateness of
-using AlphaFold 3, or using or distributing its source code or output, and
-assume any and all risks associated with such use or distribution and your
-exercise of rights and obligations under the relevant terms. Output are
-predictions with varying levels of confidence and should be interpreted
-carefully. Use discretion before relying on, publishing, downloading or
-otherwise using the AlphaFold 3 Assets.
-
-AlphaFold 3 and its output are for theoretical modeling only. They are not
-intended, validated, or approved for clinical use. You should not use the
-AlphaFold 3 or its output for clinical purposes or rely on them for medical or
-other professional advice. Any content regarding those topics is provided for
-informational purposes only and is not a substitute for advice from a qualified
-professional. See the relevant terms for the specific language governing
-permissions and limitations under the terms.
-
-### Third-party Software
-
-Use of the third-party software, libraries or code referred to in the
-[Acknowledgements](#acknowledgements) section above may be governed by separate
-terms and conditions or license provisions. Your use of the third-party
-software, libraries or code is subject to any such terms and you should check
-that you can comply with any applicable restrictions or terms and conditions
-before use.
-
-### Mirrored and Reference Databases
-
-The following databases have been: (1) mirrored by Google DeepMind; and (2) in
-part, included with the inference code package for testing purposes, and are
-available with reference to the following:
-
-*   [BFD](https://bfd.mmseqs.com/) (modified), by Steinegger M. and Söding J.,
-    modified by Google DeepMind, available under a
-    [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/deed.en).
-    See the Methods section of the
-    [AlphaFold proteome paper](https://www.nature.com/articles/s41586-021-03828-1)
-    for details.
-*   [PDB](https://wwpdb.org) (unmodified), by H.M. Berman et al., available free
-    of all copyright restrictions and made fully and freely available for both
-    non-commercial and commercial use under
-    [CC0 1.0 Universal (CC0 1.0) Public Domain Dedication](https://creativecommons.org/publicdomain/zero/1.0/).
-*   [MGnify: v2022\_05](https://ftp.ebi.ac.uk/pub/databases/metagenomics/peptide_database/2022_05/README.txt)
-    (unmodified), by Mitchell AL et al., available free of all copyright
-    restrictions and made fully and freely available for both non-commercial and
-    commercial use under
-    [CC0 1.0 Universal (CC0 1.0) Public Domain Dedication](https://creativecommons.org/publicdomain/zero/1.0/).
-*   [UniProt: 2021\_04](https://www.uniprot.org/) (unmodified), by The UniProt
-    Consortium, available under a
-    [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/deed.en).
-*   [UniRef90: 2022\_05](https://www.uniprot.org/) (unmodified) by The UniProt
-    Consortium, available under a
-    [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/deed.en).
-*   [NT: 2023\_02\_23](https://www.ncbi.nlm.nih.gov/nucleotide/) (modified) See
-    the Supplementary Information of the
-    [AlphaFold 3 paper](https://nature.com/articles/s41586-024-07487-w) for
-    details.
-*   [RFam: 14\_4](https://rfam.org/) (modified), by I. Kalvari et al., available
-    free of all copyright restrictions and made fully and freely available for
-    both non-commercial and commercial use under
-    [CC0 1.0 Universal (CC0 1.0) Public Domain Dedication](https://creativecommons.org/publicdomain/zero/1.0/).
-    See the Supplementary Information of the
-    [AlphaFold 3 paper](https://nature.com/articles/s41586-024-07487-w) for
-    details.
-*   [RNACentral: 21\_0](https://rnacentral.org/) (modified), by The RNAcentral
-    Consortium available free of all copyright restrictions and made fully and
-    freely available for both non-commercial and commercial use under
-    [CC0 1.0 Universal (CC0 1.0) Public Domain Dedication](https://creativecommons.org/publicdomain/zero/1.0/).
-    See the Supplementary Information of the
-    [AlphaFold 3 paper](https://nature.com/articles/s41586-024-07487-w) for
-    details.
+- Email: [mohammad.hemmati001@umb.edu](mailto:mohammad.hemmati001@umb.edu)
+- Questions and bug reports: please open an issue on this repository.

@@ -12,6 +12,7 @@
 
 import dataclasses
 import functools
+import os
 
 from alphafold3.jax.attention import attention_base as base
 from alphafold3.jax.common import array_view
@@ -25,6 +26,16 @@ from jaxtyping import Array, Bool, Float, Int  # pylint: disable=g-multiple-impo
 import triton
 import triton.language as tl
 import typeguard
+
+# AlphaFit: launch the grid with the batch index fastest-varying, so that
+# programs sharing the same (head, q-block) bias tiles run concurrently (better
+# L2 reuse of a batch-broadcast bias). Each program's arithmetic is unchanged.
+_BATCH_FAST = os.environ.get('LPAF_ATTN_BATCH_FAST', '0') not in ('', '0')
+# AlphaFit: optional overrides of the q-tile size and launch config (block_k,
+# which sets the online-softmax accumulation order, is not changed).
+_BLOCK_Q = int(os.environ.get('LPAF_ATTN_BLOCK_Q', '64'))
+_NUM_WARPS = int(os.environ.get('LPAF_ATTN_WARPS', '4'))
+_NUM_STAGES = int(os.environ.get('LPAF_ATTN_STAGES', '2'))
 
 
 @triton.jit
@@ -205,15 +216,21 @@ def _fwd_kernel(
     mask_bcast_sq: tl.constexpr,
     dot_fn_qk: tl.constexpr,
     dot_fn_kv: tl.constexpr,
+    batch_fast: tl.constexpr,
 ):
   """Triton MHA forward kernel."""
   # pytype: disable=annotation-type-mismatch,unsupported-operands
   block_d: tl.constexpr = jt.utils.next_power_of_2(head_dim.value)
 
   # Each thread block processes one batch element (b) and one head (h).
-  start_q = tl.program_id(1) * block_q
-  off_h = tl.program_id(0)  # int in [0, num_heads_o).
-  off_b = tl.program_id(2)  # int in [0, batch_size)
+  if batch_fast:
+    off_b = tl.program_id(0)  # int in [0, batch_size)
+    off_h = tl.program_id(1)  # int in [0, num_heads_o).
+    start_q = tl.program_id(2) * block_q
+  else:
+    start_q = tl.program_id(1) * block_q
+    off_h = tl.program_id(0)  # int in [0, num_heads_o).
+    off_b = tl.program_id(2)  # int in [0, batch_size)
 
   off_h_k = off_h // (num_heads_q // num_heads_k)
 
@@ -498,7 +515,7 @@ def _fwd(
   k_start = get_range_view(k_start, seq_len_q)
   k_end = get_range_view(k_end, seq_len_q)
 
-  block_q = 64
+  block_q = _BLOCK_Q
   block_k = 64
 
   return jt.triton_call(
@@ -527,9 +544,13 @@ def _fwd(
       kernel=_fwd_kernel,
       name="triton_flash_attention",
       out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
-      grid=(num_heads_q, triton.cdiv(seq_len_q, block_q), batch_size),
-      num_stages=2,
-      num_warps=4,
+      grid=(
+          (batch_size, num_heads_q, triton.cdiv(seq_len_q, block_q))
+          if _BATCH_FAST
+          else (num_heads_q, triton.cdiv(seq_len_q, block_q), batch_size)
+      ),
+      num_stages=_NUM_STAGES,
+      num_warps=_NUM_WARPS,
       is_causal=is_causal,
       use_attention_mask=(mask.size != 0),
       use_k_start=(k_start.size != 0),
@@ -545,6 +566,7 @@ def _fwd(
       mask_bcast_sq=(mask.strides[-2] == 0),
       dot_fn_qk=triton_utils.get_tl_dot_fn(q_k_dot_precision),
       dot_fn_kv=triton_utils.get_tl_dot_fn(weights_v_dot_precision),
+      batch_fast=_BATCH_FAST,
   ).reshape(orig_q_shape)
 
 

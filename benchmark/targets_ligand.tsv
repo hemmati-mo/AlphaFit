@@ -1,0 +1,16 @@
+pdb	tokens	kind	protein_entities	dna_entities	ligand	chains	uniprot	release	method	resolution	organism
+8UIU	1503	ligand	1	0	DR9x3(51 atoms)	3	A0A372LQN7	2024-09-18	X-ray	3.14	Neobacillus niacini
+9KHN	1716	ligand	1	0	PPGx4(26 atoms)	4	P32929	2025-11-12	X-ray	2.0	Homo sapiens
+8BSL	1966	ligand	1	0	R90x2(27 atoms)	4	O94925	2023-01-18	X-ray	2.38	Homo sapiens
+9NI6	2050	ligand	3	0	A1AZDx1(41 atoms)	3	P01116,P27986,P42336	2026-05-13	EM	3.01	Homo sapiens
+8BIQ	2306	ligand	1	0	6R9x1(26 atoms)	4	A4YDT1	2023-11-15	X-ray	2.8	Metallosphaera sedula DSM 5348
+9IPO	2430	ligand	1	0	MC3x6(46 atoms)	6	P0ABE7,Q9UKL4	2026-01-21	EM	2.41	Escherichia coli;Homo sapiens
+8R04	3192	ligand	1	0	VSZx14(26 atoms)	14	O67357	2023-12-20	X-ray	2.1	Aquifex aeolicus
+8T0E	3496	ligand	1	0	8IJx4(59 atoms)	4	O35433	2024-05-08	EM	3.3	Rattus norvegicus
+25CI	3552	ligand	1	0	A1L5Ix2(44 atoms)	4	Q13507	2026-11-11	EM	3.16	Homo sapiens
+9VXX	4247	ligand	2	0	A1EF9x1(36 atoms)	5	Q9WMB3,Q9WMB4	2026-04-29	EM	2.73	Measles morbillivirus;Measles virus genotype B3
+8PI1	4350	ligand	1	0	ZIZx5(30 atoms)	15	P22862	2023-11-01	X-ray	2.5	Pseudomonas fluorescens
+9PL0	4507	ligand	1	0	JEFx11(41 atoms)	12	Q8RGV3	2026-01-28	X-ray	2.25	Fusobacterium nucleatum
+8C1Q	5024	ligand	2	0	ZK1x4(27 atoms)	8	P19490,Q8VHX0	2023-08-30	EM	2.82	Rattus norvegicus
+8HKQ	5052	ligand	1	0	LQ9x4(28 atoms)	4	Q5JUK3	2023-08-16	EM	2.9	Homo sapiens
+9NYP	5195	ligand	2	0	A1B7Fx1(35 atoms)	7	O15381	2026-04-29	EM	2.86	Homo sapiens;unidentified

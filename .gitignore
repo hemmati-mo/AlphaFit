@@ -1,0 +1,12 @@
+# build products
+__pycache__/
+*.pyc
+*.so
+build/
+*.egg-info/
+src/alphafold3/constants/converters/*.pickle
+# never commit AlphaFold 3 model parameters, databases or outputs
+*.bin
+*.bin.zst
+af_output/
+public_databases/

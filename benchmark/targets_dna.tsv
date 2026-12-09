@@ -1,0 +1,16 @@
+pdb	tokens	kind	protein_entities	dna_entities	ligand	chains	uniprot	release	method	resolution	organism
+8JMJ	1144	dna	2	2	-	10	O25758,O25759	2024-05-29	X-ray	2.57	Helicobacter pylori 26695
+36UP	1426	dna	1	1	-	4	36UP	2026-10-07	EM	2.75	Staphylococcus aureus subsp. aureus N315
+9GEF	1482	dna	1	4	-	6	P72525	2024-10-16	X-ray	2.62	Streptococcus pneumoniae
+8FYB	2061	dna	2	4	-	10	A0AA82WPF9,A0AA82WPG7	2023-05-03	EM	3.1	Megasphaera
+9F9O	2180	dna	1	1	-	7	P03070	2025-02-05	EM	3.0	Betapolyomavirus macacae
+9GGB	2220	dna	2	2	-	5	P54098,Q9UHN1	2025-04-16	EM	2.63	Homo sapiens
+8RXD	3234	dna	1	2	-	8	A0A3A6V972	2024-10-30	EM	3.13	Legionella pneumophila
+8S7K	3330	dna	2	2	-	6	P9WG45,P9WG47	2025-10-08	EM	3.2	Mycobacterium tuberculosis
+9NUT	3798	dna	1	1	-	8	Q9UXG1	2026-04-01	EM	2.93	Saccharolobus solfataricus P2
+9Q9H	4200	dna	2	2	-	6	P49959,Q92878	2025-10-01	EM	3.11	Homo sapiens
+9QN8	4239	dna	2	1	-	13	Q06609,Q96B01	2025-12-03	EM	3.14	Homo sapiens
+8WH0	4715	dna	1	1	-	7	A0A7H0DN89	2024-10-09	EM	2.51	Monkeypox virus
+9HJU	5304	dna	3	2	-	11	P49903,Q2TAL8,Q96JP5	2025-07-09	EM	3.16	Homo sapiens
+7Z87	5521	dna	3	2	-	5	P12956,P13010,P78527	2023-01-18	EM	2.91	Homo sapiens
+8WWA	5862	dna	1	2	-	8	A0A2X0TKI6	2025-04-30	EM	3.32	African swine fever virus
