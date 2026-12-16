@@ -22,6 +22,7 @@ from alphafold3.common import base_config
 from alphafold3.model import confidences
 from alphafold3.model import feat_batch
 from alphafold3.model import features
+from alphafold3.model import lpaf
 from alphafold3.model import model_config
 from alphafold3.model.atom_layout import atom_layout
 from alphafold3.model.components import mapping
@@ -235,31 +236,126 @@ class Model(hk.Module):
     )
 
   @hk.transparent
+  def _atom_pair_pre(self, batch, embeddings, pair_pre):
+    """AlphaFit P1p: replace the atom pair conditioning in pair_pre by the
+    precomputed atom transformer pair logits."""
+    if not lpaf.ATOM_PAIR_PRE:
+      return pair_pre
+    logits = self.diffusion_module(
+        None,
+        None,
+        batch=batch,
+        embeddings=embeddings,
+        use_conditioning=True,
+        pair_pre=pair_pre,
+        precompute_atom_only=True,
+    )
+    return {'transformer_pair_act': pair_pre['transformer_pair_act'], **logits}
+
   def _sample_diffusion(
       self,
       batch: feat_batch.Batch,
       embeddings: dict[str, jnp.ndarray],
       *,
       sample_config: diffusion_head.SampleConfig,
+      key: jax.Array | None = None,
+      pair_pre: dict[str, jnp.ndarray] | None = None,
   ) -> dict[str, jnp.ndarray]:
+    if pair_pre is not None:
+      pass  # AlphaFit: precomputed by the 'diffusion_pre' stage.
+    elif lpaf.DIFF_COND_CHUNK:
+      # AlphaFit P1b: pair conditioning is independent of the noise level and
+      # positions; compute it once (row-chunked) instead of inside every step.
+      pair_pre = self.diffusion_module(
+          None,
+          None,
+          batch=batch,
+          embeddings=embeddings,
+          use_conditioning=True,
+          precompute_pair_only=True,
+      )
+      pair_pre = self._atom_pair_pre(batch, embeddings, pair_pre)
     denoising_step = functools.partial(
         self.diffusion_module,
         batch=batch,
         embeddings=embeddings,
         use_conditioning=True,
+        pair_pre=pair_pre,
     )
 
     sample = diffusion_head.sample(
         denoising_step=denoising_step,
         batch=batch,
-        key=hk.next_rng_key(),
+        key=hk.next_rng_key() if key is None else key,
         config=sample_config,
     )
     return sample
 
   def __call__(
-      self, batch: features.BatchDict, key: jax.Array | None = None
+      self,
+      batch: features.BatchDict,
+      key: jax.Array | None = None,
+      *,
+      stage: str | None = None,
+      stage_inputs: Any = None,
   ) -> ModelResult:
+    """Full model, or one stage of it (AlphaFit staged execution).
+
+    stage=None: stock forward pass.
+    stage='trunk': returns (embeddings, diffusion_key).
+    stage='diffusion': stage_inputs=(embeddings, diffusion_key); returns samples.
+    stage='heads': stage_inputs=(embeddings, samples); returns the full output.
+    The stages consume RNG keys in the same order as the stock forward pass,
+    so applying every stage with the same rng reproduces the stock sampling.
+    """
+    if stage == 'diffusion_pre_rows':
+      # AlphaFit executor: diffusion pair conditioning for a row block.
+      pair_rows, rows_start = stage_inputs
+      batch = feat_batch.Batch.from_data_dict(batch)
+      return self.diffusion_module(
+          None,
+          None,
+          batch=batch,
+          embeddings={'pair': pair_rows},
+          use_conditioning=True,
+          precompute_pair_only=True,
+          rows_start=rows_start,
+      )
+    if stage == 'diffusion_pre':
+      # AlphaFit (LPAF_STAGED=2): diffusion pair conditioning only.
+      batch = feat_batch.Batch.from_data_dict(batch)
+      pair_pre = self.diffusion_module(
+          None,
+          None,
+          batch=batch,
+          embeddings=stage_inputs,
+          use_conditioning=True,
+          precompute_pair_only=True,
+      )
+      return self._atom_pair_pre(batch, stage_inputs, pair_pre)
+    if stage == 'diffusion_pre_atom':
+      # AlphaFit executor: atom pair logits from the streamed precompute.
+      embeddings, pair_pre = stage_inputs
+      batch = feat_batch.Batch.from_data_dict(batch)
+      return self._atom_pair_pre(batch, embeddings, pair_pre)
+    if stage == 'diffusion':
+      # stage_inputs = (embeddings, diffusion_key[, pair_pre]): the key is
+      # drawn by the trunk stage at the point where the stock forward pass
+      # draws it. With pair_pre, embeddings need not contain the pair.
+      embeddings, diffusion_key, *pair_pre = stage_inputs
+      batch = feat_batch.Batch.from_data_dict(batch)
+      return self._sample_diffusion(
+          batch,
+          embeddings,
+          sample_config=self.config.heads.diffusion.eval,
+          key=diffusion_key,
+          pair_pre=pair_pre[0] if pair_pre else None,
+      )
+    if stage == 'heads':
+      batch = feat_batch.Batch.from_data_dict(batch)
+      embeddings, samples = stage_inputs
+      return self._heads(batch, embeddings, samples)
+
     if key is None:
       key = hk.next_rng_key()
 
@@ -283,7 +379,12 @@ class Model(hk.Module):
           target_feat=target_feat,
           key=subkey,
       )
-      embeddings['pair'] = embeddings['pair'].astype(jnp.float32)
+      if lpaf.BF16_PAIR_CARRY:
+        # AlphaFit P1a: the trunk pair is computed in bf16; keep it in bf16
+        # (lossless) instead of an f32 copy. Consumers cast where stock is f32.
+        assert embeddings['pair'].dtype == jnp.bfloat16, embeddings['pair'].dtype
+      else:
+        embeddings['pair'] = embeddings['pair'].astype(jnp.float32)
       embeddings['single'] = embeddings['single'].astype(jnp.float32)
       return embeddings, key
 
@@ -292,7 +393,7 @@ class Model(hk.Module):
     embeddings = {
         'pair': jnp.zeros(
             [num_res, num_res, self.config.evoformer.pair_channel],
-            dtype=jnp.float32,
+            dtype=jnp.bfloat16 if lpaf.BF16_PAIR_CARRY else jnp.float32,
         ),
         'single': jnp.zeros(
             [num_res, self.config.evoformer.seq_channel], dtype=jnp.float32
@@ -306,12 +407,20 @@ class Model(hk.Module):
       num_iter = self.config.num_recycles + 1
       embeddings, _ = hk.fori_loop(0, num_iter, recycle_body, (embeddings, key))
 
+    if stage == 'trunk':
+      # Next key in the rng sequence = the key stock uses for diffusion.
+      return embeddings, hk.next_rng_key()
+
     samples = self._sample_diffusion(
         batch,
         embeddings,
         sample_config=self.config.heads.diffusion.eval,
     )
+    return self._heads(batch, embeddings, samples)
 
+  @hk.transparent
+  def _heads(self, batch, embeddings, samples) -> ModelResult:
+    """Confidence + distogram heads and output assembly (stock code)."""
     # Compute dist_error_fn over all samples for distance error logging.
     confidence_output = mapping.sharded_map(
         lambda dense_atom_positions: confidence_head.ConfidenceHead(
@@ -337,7 +446,7 @@ class Model(hk.Module):
     }
     if self.config.return_embeddings:
       output['single_embeddings'] = embeddings['single']
-      output['pair_embeddings'] = embeddings['pair']
+      output['pair_embeddings'] = embeddings['pair'].astype(jnp.float32)
     return output
 
   @classmethod

@@ -105,6 +105,30 @@ class AtomCrossAttEncoderOutput:
   keys_mask: jnp.ndarray  # (num_subsets, num_keys)
   keys_single_cond: jnp.ndarray  # (num_subsets, num_keys, ch)
   pair_cond: jnp.ndarray  # (num_subsets, num_queries, num_keys, ch)
+  # AlphaFit P1p: precomputed decoder pair logits (pair_cond is then None).
+  decoder_pair_logits: jnp.ndarray | None = None
+
+
+def embed_trunk_pair_cond(
+    trunk_pair_cond: jnp.ndarray,  # (rows, num_tokens, ch)
+    config: 'AtomCrossAttEncoderConfig',
+    global_config: model_config.GlobalConfig,
+    name: str,
+) -> jnp.ndarray:
+  """Maps trunk pair conditioning to per_atom_pair_channels (per pair)."""
+  c = config
+  return hm.Linear(
+      c.per_atom_pair_channels,
+      precision='highest',
+      initializer=global_config.final_init,
+      name=f'{name}_embed_trunk_pair_cond',
+  )(
+      hm.LayerNorm(
+          use_fast_variance=False,
+          create_offset=False,
+          name=f'{name}_lnorm_trunk_pair_cond',
+      )(trunk_pair_cond)
+  )
 
 
 def atom_cross_att_encoder(
@@ -115,8 +139,20 @@ def atom_cross_att_encoder(
     global_config: model_config.GlobalConfig,
     batch: feat_batch.Batch,
     name: str,
+    trunk_pair_cond_embedded: jnp.ndarray | None = None,
+    atom_pair_logits: tuple[jnp.ndarray, jnp.ndarray] | None = None,
+    pair_logits_only: bool = False,
 ) -> AtomCrossAttEncoderOutput:
-  """Cross-attention on flat atom subsets and mapping to per-token features."""
+  """Cross-attention on flat atom subsets and mapping to per-token features.
+
+  AlphaFit: `trunk_pair_cond_embedded` optionally provides the already
+  embedded (num_tokens, num_tokens, per_atom_pair_channels) trunk pair
+  conditioning, i.e. `embed_trunk_pair_cond(trunk_pair_cond)`, precomputed.
+  AlphaFit P1p: `pair_logits_only` returns (encoder, decoder) atom
+  transformer pair logits computed from the (position-independent) atom pair
+  conditioning; `atom_pair_logits` supplies them, skipping the atom pair
+  conditioning entirely.
+  """
   c = config
 
   # Compute single conditioning from atom meta data and convert to queries
@@ -185,6 +221,44 @@ def atom_cross_att_encoder(
       batch.atom_cross_att.queries_to_keys, queries_mask, layout_axes=(-2, -1)
   )
 
+  if atom_pair_logits is not None:
+    enc_logits, dec_logits = atom_pair_logits
+    pair_act = None
+  else:
+    enc_logits = dec_logits = None
+    pair_act = _atom_pair_cond(
+        c, global_config, batch, name, queries_single_cond,
+        trunk_pair_cond, trunk_pair_cond_embedded)
+  if pair_logits_only:
+    def logits(stage):
+      return diffusion_transformer.CrossAttTransformer(
+          c.atom_transformer, global_config,
+          name=f'{name}_atom_transformer_{stage}',
+      )(None, None, None, None, None, None, pair_cond=pair_act,
+        logits_only=True)
+    return logits('encoder'), logits('decoder')
+
+  # Run the atom cross attention transformer.
+  queries_act = diffusion_transformer.CrossAttTransformer(
+      c.atom_transformer, global_config, name=f'{name}_atom_transformer_encoder'
+  )(
+      queries_act=queries_act,
+      queries_mask=queries_mask,
+      queries_to_keys=batch.atom_cross_att.queries_to_keys,
+      keys_mask=keys_mask,
+      queries_single_cond=queries_single_cond,
+      keys_single_cond=keys_single_cond,
+      pair_cond=pair_act,
+      pair_logits=enc_logits,
+  )
+  return _encoder_output(c, batch, name, queries_act, queries_mask,
+                         token_atoms_mask, queries_single_cond, keys_mask,
+                         keys_single_cond, pair_act, dec_logits)
+
+
+def _atom_pair_cond(c, global_config, batch, name, queries_single_cond,
+                    trunk_pair_cond, trunk_pair_cond_embedded):
+  """Atom pair conditioning of atom_cross_att_encoder (stock code, moved)."""
   # Embed single features into the pair conditioning.
   # shape (num_subsets, num_queries, num_keys, ch)
   row_act = hm.Linear(
@@ -200,25 +274,19 @@ def atom_cross_att_encoder(
   )(jax.nn.relu(pair_cond_keys_input))
   pair_act = row_act[:, :, None, :] + col_act[:, None, :, :]
 
-  if trunk_pair_cond is not None:
+  if trunk_pair_cond is not None or trunk_pair_cond_embedded is not None:
     # If provided, broadcast the pair conditioning for the trunk (evoformer
     # pairs) to the atom pair activations. This should boost ligands, but also
     # help for cross attention within proteins, because we always have atoms
     # from multiple residues in a subset.
     # Map trunk pair conditioning to per_atom_pair_channels
     # (num_tokens, num_tokens, per_atom_pair_channels)
-    trunk_pair_cond = hm.Linear(
-        c.per_atom_pair_channels,
-        precision='highest',
-        initializer=global_config.final_init,
-        name=f'{name}_embed_trunk_pair_cond',
-    )(
-        hm.LayerNorm(
-            use_fast_variance=False,
-            create_offset=False,
-            name=f'{name}_lnorm_trunk_pair_cond',
-        )(trunk_pair_cond)
-    )
+    if trunk_pair_cond_embedded is not None:
+      trunk_pair_cond = trunk_pair_cond_embedded
+    else:
+      trunk_pair_cond = embed_trunk_pair_cond(
+          trunk_pair_cond, c, global_config, name
+      )
 
     # Create the GatherInfo into a flattened trunk_pair_cond from the
     # queries and keys gather infos.
@@ -304,19 +372,13 @@ def atom_cross_att_encoder(
       initializer=global_config.final_init,
       name=f'{name}_pair_mlp_3',
   )(jax.nn.relu(pair_act2))
+  return pair_act
 
-  # Run the atom cross attention transformer.
-  queries_act = diffusion_transformer.CrossAttTransformer(
-      c.atom_transformer, global_config, name=f'{name}_atom_transformer_encoder'
-  )(
-      queries_act=queries_act,
-      queries_mask=queries_mask,
-      queries_to_keys=batch.atom_cross_att.queries_to_keys,
-      keys_mask=keys_mask,
-      queries_single_cond=queries_single_cond,
-      keys_single_cond=keys_single_cond,
-      pair_cond=pair_act,
-  )
+
+def _encoder_output(c, batch, name, queries_act, queries_mask,
+                    token_atoms_mask, queries_single_cond, keys_mask,
+                    keys_single_cond, pair_act, dec_logits):
+  """Tail of atom_cross_att_encoder (stock code, moved)."""
   queries_act *= queries_mask[..., None]
   skip_connection = queries_act
 
@@ -341,6 +403,7 @@ def atom_cross_att_encoder(
       keys_mask=keys_mask,
       keys_single_cond=keys_single_cond,
       pair_cond=pair_act,
+      decoder_pair_logits=dec_logits,
   )
 
 
@@ -392,6 +455,7 @@ def atom_cross_att_decoder(
       queries_single_cond=enc.queries_single_cond,
       keys_single_cond=enc.keys_single_cond,
       pair_cond=enc.pair_cond,
+      pair_logits=enc.decoder_pair_logits,
   )
   queries_act *= enc.queries_mask[..., None]
   queries_act = hm.LayerNorm(

@@ -14,7 +14,9 @@ from alphafold3.common import base_config
 from alphafold3.jax.gated_linear_unit import gated_linear_unit
 from alphafold3.model import model_config
 from alphafold3.model.atom_layout import atom_layout
+from alphafold3.model import lpaf
 from alphafold3.model.components import haiku_modules as hm
+from alphafold3.model.components import mapping
 import haiku as hk
 import jax
 from jax import numpy as jnp
@@ -154,15 +156,46 @@ def self_attention(
   q = q.astype(jnp.float32)
   k = k.astype(jnp.float32)
   bias = bias.astype(jnp.float32)
-  logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
-  if pair_logits is not None:
-    logits += pair_logits  # (num_heads, seq_len, seq_len)
-  weights = jax.nn.softmax(logits, axis=-1)
-  weights = jnp.asarray(weights, dtype=x.dtype)
-
   v_shape = (num_head, value_dim)
-  v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
-  weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
+  if lpaf.DIFF_ATTN_CHUNK and pair_logits is not None and q.ndim == 3:
+    # AlphaFit P1c: evaluate attention in query chunks. Each query row's
+    # logits/softmax/weighted sum are computed exactly as in stock.
+    v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
+    q_scaled = q * key_dim ** (-0.5)
+    out_dtype = x.dtype
+
+    fused = isinstance(pair_logits, tuple)
+    if fused:
+      # AlphaFit P1n: (LayerNorm(pair cond), projection weights, block index).
+      pair_act, logits_w, block_idx = pair_logits
+      pair_logits = pair_act  # row blocks of it are passed to `attend`
+
+    def attend(q_rows, pair_logits_rows):
+      if fused:
+        rows = jnp.einsum('...a, ahi->...hi', pair_logits_rows, logits_w,
+                          precision=hm.DEFAULT_PRECISION)
+        rows = jnp.transpose(rows, [2, 3, 0, 1])  # [blocks, heads, q, k]
+        pair_logits_rows = jax.lax.dynamic_index_in_dim(
+            rows, block_idx, keepdims=False)
+      logits = jnp.einsum('...qhc,...khc->...hqk', q_rows, k) + bias
+      logits += pair_logits_rows
+      weights = jax.nn.softmax(logits, axis=-1)
+      weights = jnp.asarray(weights, dtype=out_dtype)
+      return jnp.einsum('...hqk,...khc->...qhc', weights, v)
+
+    weighted_avg = mapping.sharded_apply(
+        attend, lpaf.DIFF_ATTN_CHUNK, in_axes=(0, 0 if fused else 1),
+        out_axes=0,
+    )(q_scaled, pair_logits)
+  else:
+    logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
+    if pair_logits is not None:
+      logits += pair_logits  # (num_heads, seq_len, seq_len)
+    weights = jax.nn.softmax(logits, axis=-1)
+    weights = jnp.asarray(weights, dtype=x.dtype)
+
+    v = hm.Linear(v_shape, use_bias=False, name=f'{name}v_projection')(x)
+    weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
   weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
 
   gate_logits = hm.Linear(
@@ -201,11 +234,21 @@ class Transformer(hk.Module):
 
   def __call__(
       self,
-      act: jnp.ndarray,
-      mask: jnp.ndarray,
-      single_cond: jnp.ndarray,
+      act: jnp.ndarray | None,
+      mask: jnp.ndarray | None,
+      single_cond: jnp.ndarray | None,
       pair_cond: jnp.ndarray | None,
+      pair_act: jnp.ndarray | None = None,
+      pair_norm_only: bool = False,
   ) -> jnp.ndarray:
+    if pair_norm_only:
+      # AlphaFit P1b: only the per-pair input LayerNorm (row blocks OK).
+      # Routed through __call__ so the parameter path matches stock.
+      return hm.LayerNorm(
+          name='pair_input_layer_norm',
+          use_fast_variance=False,
+          create_offset=False,
+      )(pair_cond)
     def block(act, pair_logits):
       act += self_attention(
           act,
@@ -226,7 +269,10 @@ class Transformer(hk.Module):
       return act, None
 
     # Precompute pair logits for performance
-    if pair_cond is None:
+    if pair_act is not None:
+      # AlphaFit P1b: LayerNorm(pair_cond) supplied precomputed.
+      assert pair_cond is None
+    elif pair_cond is None:
       pair_act = None
     else:
       pair_act = hm.LayerNorm(
@@ -239,8 +285,23 @@ class Transformer(hk.Module):
     num_super_blocks = self.config.num_blocks // self.config.super_block_size
 
     def super_block(act):
+      if (lpaf.DIFF_LOGITS_FUSED and lpaf.DIFF_ATTN_CHUNK
+          and pair_act is not None):
+        # AlphaFit P1n: the stock projection's parameters (same name and
+        # getter as hm.Linear); logits are formed per query chunk.
+        sb, nh = self.config.super_block_size, self.config.attention.num_head
+        with hk.name_scope('pair_logits_projection'):
+          logits_w = hk.get_parameter(
+              'weights', (pair_act.shape[-1], sb, nh), pair_act.dtype,
+              hk.initializers.TruncatedNormal())
+        return hk.experimental.layer_stack(
+            sb, with_per_layer_inputs=True
+        )(lambda a, l: block(a, (pair_act, logits_w, l)))(
+            act, jnp.arange(sb, dtype=jnp.int32))
       if pair_act is None:
         pair_logits = None
+      elif lpaf.DIFF_LOGITS_CHUNK and pair_act.shape[0] > lpaf.DIFF_LOGITS_CHUNK:
+        pair_logits = self._pair_logits_rows(pair_act, lpaf.DIFF_LOGITS_CHUNK)
       else:
         pair_logits = hm.Linear(
             (self.config.super_block_size, self.config.attention.num_head),
@@ -254,6 +315,34 @@ class Transformer(hk.Module):
     return hk.experimental.layer_stack(
         num_super_blocks, with_per_layer_inputs=True
     )(super_block)(act)[0]
+
+
+def _transformer_pair_logits_rows(self, pair_act, chunk):
+  """AlphaFit P1l: stock pair_logits_projection, row block by row block.
+
+  Each row block's [r, N, blocks, heads] logits are transposed to
+  [blocks, heads, r, N] and written into a channel-major buffer (layout pinned
+  by a Pallas copy), so the full logits exist once, in the layout the
+  attention reads.
+  """
+  sb, nh = self.config.super_block_size, self.config.attention.num_head
+  linear = hm.Linear((sb, nh), name='pair_logits_projection')
+  n = pair_act.shape[0]
+
+  def fill(buf, i):
+    start = jnp.minimum(i * chunk, n - chunk)
+    rows = jax.lax.dynamic_slice_in_dim(pair_act, start, chunk, 0)
+    blk = jnp.transpose(linear(rows), [2, 3, 0, 1]).reshape(sb * nh, chunk * n)
+    blk = mapping.pin_row_major(blk)
+    return jax.lax.dynamic_update_slice_in_dim(buf, blk, start * n, 1), None
+
+  buf, _ = hk.scan(
+      fill, jnp.zeros((sb * nh, n * n), pair_act.dtype),
+      jnp.arange(-(-n // chunk), dtype=jnp.int32))
+  return buf.reshape(sb, nh, n, n)
+
+
+Transformer._pair_logits_rows = hk.transparent(_transformer_pair_logits_rows)
 
 
 class CrossAttentionConfig(base_config.BaseConfig):
@@ -357,7 +446,11 @@ class CrossAttTransformer(hk.Module):
       queries_single_cond: jnp.ndarray,  # (num_subsets, num_queries, ch)
       keys_single_cond: jnp.ndarray,  # (num_subsets, num_keys, ch)
       pair_cond: jnp.ndarray,  # (num_subsets, num_queries, num_keys, ch)
+      pair_logits: jnp.ndarray | None = None,
+      logits_only: bool = False,
   ) -> jnp.ndarray:
+    """AlphaFit: `logits_only` returns the precomputed pair logits (stock
+    code below); `pair_logits` supplies them, skipping that computation."""
     def block(queries_act, pair_logits):
       # copy the queries activations to the keys layout
       keys_act = atom_layout.convert(
@@ -385,19 +478,22 @@ class CrossAttTransformer(hk.Module):
       )
       return queries_act, None
 
-    # Precompute pair logits for performance
-    pair_act = hm.LayerNorm(
-        name='pair_input_layer_norm',
-        use_fast_variance=False,
-        create_offset=False,
-    )(pair_cond)
-    # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
-    pair_logits = hm.Linear(
-        (self.config.num_blocks, self.config.attention.num_head),
-        name='pair_logits_projection',
-    )(pair_act)
-    # (num_block, num_subsets, num_heads, num_queries, num_keys)
-    pair_logits = jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
+    if pair_logits is None:
+      # Precompute pair logits for performance
+      pair_act = hm.LayerNorm(
+          name='pair_input_layer_norm',
+          use_fast_variance=False,
+          create_offset=False,
+      )(pair_cond)
+      # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
+      pair_logits = hm.Linear(
+          (self.config.num_blocks, self.config.attention.num_head),
+          name='pair_logits_projection',
+      )(pair_act)
+      # (num_block, num_subsets, num_heads, num_queries, num_keys)
+      pair_logits = jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
+      if logits_only:
+        return pair_logits
 
     return hk.experimental.layer_stack(
         self.config.num_blocks, with_per_layer_inputs=True

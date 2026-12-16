@@ -15,8 +15,10 @@ import functools
 from alphafold3.common import base_config
 from alphafold3.model import feat_batch
 from alphafold3.model import features
+from alphafold3.model import lpaf
 from alphafold3.model import model_config
 from alphafold3.model.components import haiku_modules as hm
+from alphafold3.model.components import mapping
 from alphafold3.model.components import utils
 from alphafold3.model.network import atom_cross_attention
 from alphafold3.model.network import featurization
@@ -75,14 +77,31 @@ class Evoformer(hk.Module):
     self.global_config = global_config
 
   def _relative_encoding(
-      self, batch: feat_batch.Batch, pair_activations: jnp.ndarray
+      self,
+      batch: feat_batch.Batch,
+      pair_activations: jnp.ndarray,
+      left_tok: dict[str, jnp.ndarray] | None = None,
+      right_tok: dict[str, jnp.ndarray] | None = None,
   ) -> jnp.ndarray:
-    """Add relative position encodings."""
-    rel_feat = featurization.create_relative_encoding(
-        seq_features=batch.token_features,
-        max_relative_idx=self.config.max_relative_idx,
-        max_relative_chain=self.config.max_relative_chain,
-    )
+    """Add relative position encodings.
+
+    AlphaFit: with `left_tok`/`right_tok` (row-block / all token features),
+    `pair_activations` is a row block and the matching block of the encoding
+    is used.
+    """
+    if left_tok is None:
+      rel_feat = featurization.create_relative_encoding(
+          seq_features=batch.token_features,
+          max_relative_idx=self.config.max_relative_idx,
+          max_relative_chain=self.config.max_relative_chain,
+      )
+    else:
+      rel_feat = featurization.create_relative_encoding_rows(
+          left_tok,
+          right_tok,
+          max_relative_idx=self.config.max_relative_idx,
+          max_relative_chain=self.config.max_relative_chain,
+      )
     rel_feat = rel_feat.astype(pair_activations.dtype)
 
     pair_activations += hm.Linear(
@@ -123,6 +142,15 @@ class Evoformer(hk.Module):
       pair_activations: jnp.ndarray,
   ) -> jnp.ndarray:
     """Embeds bond features and merges into pair activations."""
+    contact_matrix = self._contact_matrix(batch)
+    bonds_act = hm.Linear(self.config.pair_channel, name='bond_embedding')(
+        contact_matrix[:, :, None].astype(pair_activations.dtype)
+    )
+    return pair_activations + bonds_act
+
+  @hk.transparent
+  def _contact_matrix(self, batch: feat_batch.Batch) -> jnp.ndarray:
+    """Token-token bond contact matrix (stock construction)."""
     # Construct contact matrix.
     num_tokens = batch.token_features.token_index.shape[0]
     contact_matrix = jnp.zeros((num_tokens, num_tokens))
@@ -161,11 +189,78 @@ class Evoformer(hk.Module):
 
     # Because all the padded index's are 0's.
     contact_matrix = contact_matrix.at[0, 0].set(0.0)
+    return contact_matrix
 
-    bonds_act = hm.Linear(self.config.pair_channel, name='bond_embedding')(
-        contact_matrix[:, :, None].astype(pair_activations.dtype)
+  @hk.transparent
+  def _initial_pair_rows(
+      self,
+      batch: feat_batch.Batch,
+      prev_pair: jnp.ndarray,
+      target_feat: jnp.ndarray,
+      chunk: int,
+      inplace: bool = False,
+  ) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """AlphaFit P1h: stock initial pair embedding, built in row blocks.
+
+    pair = (left_single[i] + right_single[j]) + prev_embedding(LN(prev[i,j]))
+           + position_activations(rel_feat[i,j]) + bond_embedding(contact[i,j])
+    with the same module parameters and the same order of additions.
+    """
+    left_single = hm.Linear(self.config.pair_channel, name='left_single')(
+        target_feat
     )
-    return pair_activations + bonds_act
+    right_single = hm.Linear(self.config.pair_channel, name='right_single')(
+        target_feat
+    )
+    dtype = left_single.dtype
+    mask = batch.token_features.mask
+    pair_mask = (mask[:, None] * mask[None, :]).astype(dtype)
+    prev_norm = hm.LayerNorm(name='prev_embedding_layer_norm')
+    prev_linear = hm.Linear(
+        self.config.pair_channel,
+        name='prev_embedding',
+        initializer=self.global_config.final_init,
+    )
+    bond_linear = hm.Linear(self.config.pair_channel, name='bond_embedding')
+    contact_matrix = self._contact_matrix(batch)
+    tf = batch.token_features
+    right = {
+        'token_index': tf.token_index,
+        'residue_index': tf.residue_index,
+        'asym_id': tf.asym_id,
+        'entity_id': tf.entity_id,
+        'sym_id': tf.sym_id,
+    }
+
+    def rows(prev_rows, left_rows, left_tok, contact_rows):
+      pair = left_rows[:, None] + right_single[None]
+      pair += prev_linear(prev_norm(prev_rows.astype(pair.dtype)))
+      pair = self._relative_encoding(
+          batch, pair, left_tok=left_tok, right_tok=right
+      )
+      pair = pair + bond_linear(contact_rows[:, :, None].astype(pair.dtype))
+      return pair
+
+    if inplace:
+      # AlphaFit executor: row block i of the new pair depends only on row
+      # block i of the previous-recycle pair, so it is written over it.
+      keys = sorted(right)
+
+      def update(prev_rows, left_rows, contact_rows, *tok_rows):
+        return rows(prev_rows, left_rows, dict(zip(keys, tok_rows)),
+                    contact_rows)
+
+      assert prev_pair.dtype == left_single.dtype, prev_pair.dtype
+      pair_activations = mapping.inplace_blocks(
+          update, prev_pair, chunk, axis=0,
+          blocked_extras=((left_single, 0), (contact_matrix, 0),
+                          *[(right[k], 0) for k in keys]),
+      )
+      return pair_activations, pair_mask
+    pair_activations = mapping.sharded_apply(
+        rows, chunk, in_axes=(0, 0, 0, 0), out_axes=0
+    )(prev_pair, left_single, right, contact_matrix)
+    return pair_activations, pair_mask
 
   @hk.transparent
   def _embed_template_pair(
@@ -197,16 +292,8 @@ class Evoformer(hk.Module):
     return pair_activations + template_act, key
 
   @hk.transparent
-  def _embed_process_msa(
-      self,
-      msa_batch: features.MSA,
-      pair_activations: jnp.ndarray,
-      pair_mask: jnp.ndarray,
-      key: jnp.ndarray,
-      target_feat: jnp.ndarray,
-  ) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Processes MSA and returns updated pair activations."""
-    dtype = pair_activations.dtype
+  def _msa_inputs(self, msa_batch, key, target_feat, dtype):
+    """MSA shuffle/truncation and input embedding (stock code)."""
     msa_batch, key = featurization.shuffle_msa(key, msa_batch)
     msa_batch = featurization.truncate_msa_batch(msa_batch, self.config.num_msa)
     msa_feat = featurization.create_msa_feat(msa_batch).astype(dtype)
@@ -219,6 +306,90 @@ class Evoformer(hk.Module):
         self.config.msa_channel, name='extra_msa_target_feat'
     )(target_feat)[None]
     msa_mask = msa_batch.mask.astype(dtype)
+    return msa_activations, msa_mask, key
+
+  @hk.transparent
+  def _single_init(self, prev_single, target_feat):
+    """Initial single activations (stock code)."""
+    single_activations = hm.Linear(
+        self.config.seq_channel, name='single_activations'
+    )(target_feat)
+
+    single_activations += hm.Linear(
+        single_activations.shape[-1],
+        name='prev_single_embedding',
+        initializer=self.global_config.final_init,
+    )(
+        hm.LayerNorm(name='prev_single_embedding_layer_norm')(
+            prev_single.astype(single_activations.dtype)
+        )
+    )
+    return single_activations
+
+  @hk.transparent
+  def _segment(self, segment, batch, prev, target_feat, key, seg_in):
+    """AlphaFit op-level executor: one piece of the recycle iteration."""
+    if segment == 'embed':
+      return self._initial_pair_rows(
+          batch, prev['pair'], target_feat, lpaf.EMBED_CHUNK, inplace=True
+      )
+    if segment == 'template':
+      pair_activations, pair_mask = seg_in
+      return self._embed_template_pair(
+          batch=batch,
+          pair_activations=pair_activations,
+          pair_mask=pair_mask,
+          key=key,
+      )
+    if segment in ('tmpl_query', 'tmpl_one', 'tmpl_out'):
+      # Template module in pieces (see TemplateEmbedding segments).
+      template_module = template_modules.TemplateEmbedding(
+          self.config.template, self.global_config
+      )
+      pair_mask = seg_in[-1]
+      asym_id = batch.token_features.asym_id
+      multichain_mask = (asym_id[:, None] == asym_id[None, :]).astype(
+          pair_mask.dtype)
+      if segment == 'tmpl_query':
+        pair_activations, _ = seg_in
+        key, subkey = jax.random.split(key)
+        query_term = template_module(
+            pair_activations, batch.templates, pair_mask, multichain_mask,
+            subkey, segment='query')
+        return query_term, key, subkey
+      if segment == 'tmpl_one':
+        query_term, summed, t, _ = seg_in
+        return template_module(
+            None, batch.templates, pair_mask, multichain_mask, key,
+            segment='one', seg_in=(query_term, summed, t))
+      pair_activations, summed, _ = seg_in
+      return template_module(
+          None, batch.templates, pair_mask, multichain_mask, None,
+          segment='out', seg_in=(pair_activations, summed))
+    if segment == 'msa_embed':
+      dtype = target_feat.dtype
+      msa_activations, msa_mask, _ = self._msa_inputs(
+          batch.msa, key, target_feat, dtype
+      )
+      return msa_activations, msa_mask
+    if segment == 'single_init':
+      return self._single_init(prev['single'], target_feat)
+    raise ValueError(segment)
+
+  @hk.transparent
+  def _embed_process_msa(
+      self,
+      msa_batch: features.MSA,
+      pair_activations: jnp.ndarray,
+      pair_mask: jnp.ndarray,
+      key: jnp.ndarray,
+      target_feat: jnp.ndarray,
+  ) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Processes MSA and returns updated pair activations."""
+    dtype = pair_activations.dtype
+    msa_activations, msa_mask, key = self._msa_inputs(
+        msa_batch, key, target_feat, dtype
+    )
 
     # Evoformer MSA stack.
     evoformer_input = {'msa': msa_activations, 'pair': pair_activations}
@@ -246,9 +417,14 @@ class Evoformer(hk.Module):
       prev: dict[str, jnp.ndarray],
       target_feat: jnp.ndarray,
       key: jnp.ndarray,
+      segment: str | None = None,
+      seg_in=None,
   ) -> dict[str, jnp.ndarray]:
 
     assert self.global_config.bfloat16 in {'all', 'none'}
+    if segment is not None:
+      with utils.bfloat16_context():
+        return self._segment(segment, batch, prev, target_feat, key, seg_in)
 
     num_residues = target_feat.shape[0]
     assert batch.token_features.aatype.shape == (num_residues,)
@@ -258,25 +434,30 @@ class Evoformer(hk.Module):
     )
 
     with utils.bfloat16_context():
-      pair_activations, pair_mask = self._seq_pair_embedding(
-          batch.token_features, target_feat
-      )
+      if lpaf.EMBED_CHUNK and num_residues > lpaf.EMBED_CHUNK:
+        pair_activations, pair_mask = self._initial_pair_rows(
+            batch, prev['pair'], target_feat, lpaf.EMBED_CHUNK
+        )
+      else:
+        pair_activations, pair_mask = self._seq_pair_embedding(
+            batch.token_features, target_feat
+        )
 
-      pair_activations += hm.Linear(
-          pair_activations.shape[-1],
-          name='prev_embedding',
-          initializer=self.global_config.final_init,
-      )(
-          hm.LayerNorm(name='prev_embedding_layer_norm')(
-              prev['pair'].astype(pair_activations.dtype)
-          )
-      )
+        pair_activations += hm.Linear(
+            pair_activations.shape[-1],
+            name='prev_embedding',
+            initializer=self.global_config.final_init,
+        )(
+            hm.LayerNorm(name='prev_embedding_layer_norm')(
+                prev['pair'].astype(pair_activations.dtype)
+            )
+        )
 
-      pair_activations = self._relative_encoding(batch, pair_activations)
+        pair_activations = self._relative_encoding(batch, pair_activations)
 
-      pair_activations = self._embed_bonds(
-          batch=batch, pair_activations=pair_activations
-      )
+        pair_activations = self._embed_bonds(
+            batch=batch, pair_activations=pair_activations
+        )
 
       pair_activations, key = self._embed_template_pair(
           batch=batch,
@@ -293,19 +474,7 @@ class Evoformer(hk.Module):
       )
       del key  # Unused after this point.
 
-      single_activations = hm.Linear(
-          self.config.seq_channel, name='single_activations'
-      )(target_feat)
-
-      single_activations += hm.Linear(
-          single_activations.shape[-1],
-          name='prev_single_embedding',
-          initializer=self.global_config.final_init,
-      )(
-          hm.LayerNorm(name='prev_single_embedding_layer_norm')(
-              prev['single'].astype(single_activations.dtype)
-          )
-      )
+      single_activations = self._single_init(prev['single'], target_feat)
 
       def pairformer_fn(x):
         pairformer_iteration = modules.PairFormerIteration(

@@ -14,9 +14,11 @@ from alphafold3.common import base_config
 from alphafold3.constants import residue_names
 from alphafold3.jax import geometry
 from alphafold3.model import features
+from alphafold3.model import lpaf
 from alphafold3.model import model_config
 from alphafold3.model import protein_data_processing
 from alphafold3.model.components import haiku_modules as hm
+from alphafold3.model.components import mapping
 from alphafold3.model.network import modules
 from alphafold3.model.scoring import scoring
 import haiku as hk
@@ -134,8 +136,16 @@ class TemplateEmbedding(hk.Module):
       padding_mask_2d: jnp.ndarray,
       multichain_mask_2d: jnp.ndarray,
       key: jnp.ndarray,
+      segment: str | None = None,
+      seg_in=None,
   ) -> jnp.ndarray:
     """Generate an embedding for a set of templates.
+
+    AlphaFit op-level executor segments (same arithmetic, split in programs):
+      'query': the query term shared by all templates, [N, N, C_t].
+      'one':   seg_in=(query_term, summed, t): summed + embedding of template t.
+      'out':   seg_in=(pair, summed): pair + output_linear(relu(mean)), added
+               into `pair` row block by row block.
 
     Args:
       query_embedding: [num_res, num_res, num_channel] a query tensor that will
@@ -150,6 +160,9 @@ class TemplateEmbedding(hk.Module):
       An embedding of size [num_res, num_res, num_channels]
     """
     c = self.config
+    if segment is not None:
+      return self._segment(segment, seg_in, templates, padding_mask_2d,
+                           multichain_mask_2d, key, query_embedding)
     num_residues = query_embedding.shape[0]
     num_templates = templates.aatype.shape[0]
     query_num_channels = query_embedding.shape[2]
@@ -205,8 +218,58 @@ class TemplateEmbedding(hk.Module):
     return embedding
 
 
+def _template_segment(self, segment, seg_in, templates, padding_mask_2d,
+                      multichain_mask_2d, key, query_embedding):
+  """TemplateEmbedding segments for the AlphaFit executor."""
+  num_templates = templates.aatype.shape[0]
+  template_embedder = SingleTemplateEmbedding(self.config, self.global_config)
+  if segment == 'query':
+    return template_embedder(query_embedding, None, None, None, None,
+                             query_term_chunk=lpaf.EMBED_CHUNK)
+  if segment == 'one':
+    query_term, summed, t = seg_in
+    subkeys = jnp.array(jax.random.split(key, num_templates))
+    one = jax.tree.map(
+        lambda a: jax.lax.dynamic_index_in_dim(a, t, keepdims=False),
+        (templates, subkeys))
+    return summed + template_embedder(
+        None, one[0], padding_mask_2d, multichain_mask_2d, one[1],
+        query_term=query_term)
+  if segment == 'out':
+    pair, summed = seg_in
+    output_linear = hm.Linear(
+        pair.shape[-1], initializer='relu', name='output_linear')
+
+    def rows(pair_rows, summed_rows):
+      embedding = summed_rows / (1e-7 + num_templates)
+      embedding = jax.nn.relu(embedding)
+      return pair_rows + output_linear(embedding)
+
+    return mapping.inplace_blocks(
+        rows, pair, lpaf.EMBED_CHUNK, axis=0, blocked_extras=((summed, 0),))
+  raise ValueError(segment)
+
+
 class SingleTemplateEmbedding(hk.Module):
   """Embed a single template."""
+
+  @hk.transparent
+  def _query_term(self, query_embedding, chunk):
+    """AlphaFit: template_pair_embedding_8(LayerNorm(query)), row blocks.
+
+    Called from __call__ (query_term_chunk=...) so parameter names match.
+    """
+    norm = hm.LayerNorm(name='query_embedding_norm')
+    # Index 8 = position of the query term in the stock input list.
+    linear = hm.Linear(
+        self.config.num_channels,
+        num_input_dims=1,
+        initializer='relu',
+        name='template_pair_embedding_8',
+    )
+    return mapping.sharded_apply(
+        lambda rows: linear(norm(rows)), chunk, in_axes=0, out_axes=0
+    )(query_embedding)
 
   def __init__(
       self,
@@ -225,8 +288,14 @@ class SingleTemplateEmbedding(hk.Module):
       padding_mask_2d: jnp.ndarray,
       multichain_mask_2d: jnp.ndarray,
       key: jnp.ndarray,
+      query_term: jnp.ndarray | None = None,
+      query_term_chunk: int | None = None,
   ) -> jnp.ndarray:
     """Build the single template embedding graph.
+
+    AlphaFit: `query_term` = the precomputed last input term
+    (template_pair_embedding_8(LayerNorm(query_embedding))), identical for all
+    templates; when given, query_embedding is not used.
 
     Args:
       query_embedding: (num_res, num_res, num_channels) - embedding of the query
@@ -244,6 +313,10 @@ class SingleTemplateEmbedding(hk.Module):
     """
     gc = self.global_config
     c = self.config
+    if query_term_chunk:
+      return self._query_term(query_embedding, query_term_chunk)
+    if query_term is not None:
+      query_embedding = query_term
     assert padding_mask_2d.dtype == query_embedding.dtype
     dtype = query_embedding.dtype
     num_channels = self.config.num_channels
@@ -314,6 +387,16 @@ class SingleTemplateEmbedding(hk.Module):
       to_concat.extend([(x, 0) for x in unit_vector])
       to_concat.append((backbone_mask_2d, 0))
 
+      if query_term is not None:
+        act = 0
+        for i, (x, n_input_dims) in enumerate(to_concat):
+          act += hm.Linear(
+              num_channels,
+              num_input_dims=n_input_dims,
+              initializer='relu',
+              name=f'template_pair_embedding_{i}',
+          )(x)
+        return act + query_term  # the last input term, as in the loop below
       query_embedding = hm.LayerNorm(name='query_embedding_norm')(
           query_embedding
       )
@@ -349,3 +432,6 @@ class SingleTemplateEmbedding(hk.Module):
 
     act = hm.LayerNorm(name='output_layer_norm')(act)
     return act
+
+
+TemplateEmbedding._segment = hk.transparent(_template_segment)

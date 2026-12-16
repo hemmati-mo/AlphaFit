@@ -246,3 +246,71 @@ def inference_subbatch(
   output = sharded_module(*batched_args)
 
   return output
+
+
+def inplace_blocks(fn, act, block, axis=0, blocked_extras=()):
+  """AlphaFit: act with every block B along `axis` replaced by fn(act[B], ...).
+
+  `fn` must compute each slice along `axis` independently of the others (e.g.
+  a residual update of rows). Blocks are processed sequentially and written
+  back in place, so only the block being updated needs extra memory. All
+  blocks have the same size: the last block is clamped to the end of the axis
+  and entries already updated by the previous block are kept unchanged.
+
+  Args:
+    fn: function(act_block, *extra_blocks) -> new act_block.
+    act: array to update.
+    block: block size along `axis`.
+    axis: axis of `act` to block over.
+    blocked_extras: sequence of (array, axis) sliced like `act`.
+
+  Returns:
+    Updated `act`.
+  """
+  n = act.shape[axis]
+  if n <= block:
+    return fn(act, *[e for e, _ in blocked_extras])
+  num_blocks = -(-n // block)
+
+  def body(carry, i):
+    start = jnp.minimum(i * block, n - block)
+    blk = jax.lax.dynamic_slice_in_dim(carry, start, block, axis)
+    extras = [jax.lax.dynamic_slice_in_dim(e, start, block, ax)
+              for e, ax in blocked_extras]
+    new = fn(blk, *extras)
+    if n % block:
+      done = (start + jnp.arange(block)) < i * block
+      shape = [1] * new.ndim
+      shape[axis] = block
+      new = jnp.where(done.reshape(shape), blk, new)
+    return jax.lax.dynamic_update_slice_in_dim(carry, new, start, axis), None
+
+  out, _ = hk.scan(body, act, jnp.arange(num_blocks, dtype=jnp.int32))
+  return out
+
+
+def pin_row_major(x, block=(16, 1024)):
+  """AlphaFit: identity copy of a 2-D array through a Pallas (Triton) kernel.
+
+  A custom kernel's operands and results use the default row-major layout, so
+  this pins the physical layout of `x` (XLA's layout assignment cannot pick a
+  transposed layout for it and then insert a full-size transpose later).
+  Values are copied unchanged.
+  """
+  from jax.experimental import pallas as pl  # pylint: disable=g-import-not-at-top
+  import math  # pylint: disable=g-import-not-at-top
+  r, m = x.shape
+  br = math.gcd(r, block[0])
+  bm = math.gcd(m, block[1])  # power-of-two tile that divides the array
+
+  def kernel(x_ref, o_ref):
+    o_ref[...] = x_ref[...]
+
+  spec = pl.BlockSpec((br, bm), lambda i, j: (i, j))
+  return pl.pallas_call(
+      kernel,
+      out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+      grid=(r // br, m // bm),
+      in_specs=[spec],
+      out_specs=spec,
+  )(x)

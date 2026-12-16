@@ -1,0 +1,29 @@
+pdb	tokens	entities	chains	uniprot	release	method	resolution	organism
+8UC7	2640	1	4	O60741	2024-07-31	EM	2.9	Homo sapiens
+9QFJ	2700	2	10	P23528,P60709	2025-10-08	EM	2.31	Homo sapiens
+9Z3L	2904	2	8	P49137,Q16539	2026-11-11	X-ray	2.7	Homo sapiens
+8R05	2912	1	14	Q7N0L3	2023-12-20	X-ray	2.5	Photorhabdus laumondii
+9Q9N	3219	2	6	P10211	2025-09-03	EM	3.0	Human alphaherpesvirus 1 strain 17;Vicugna pacos
+8YY6	3312	3	9	R4R670	2025-10-15	EM	3.4	Homo sapiens;human gammaherpesvirus 4
+9LEZ	3525	1	5	B6F2F5,Q401N2	2026-04-22	EM	2.54	Enterovirus A71;Homo sapiens
+7FS5	3576	1	8	P30613	2023-04-12	X-ray	2.182	Homo sapiens
+8IZM	3825	2	5	C0JJ97,C0JJA4	2024-04-17	EM	3.01	Mumps virus strain Jeryl Lynn
+8FTY	4072	3	8	A0A7E5VY83	2024-01-17	X-ray	1.95	Trichoplusia ni
+8TSL	4136	3	12	A0A2S5T447,A0A2S5T4A0,A0A2S5T4B3	2024-04-17	EM	3.4	Caldimonas thermodepolymerans
+9XO2	4254	3	5	A0A7G4RNN0	2026-08-05	EM	2.71	Porcine epidemic diarrhea virus;Sus scrofa
+9PWF	4416	1	4	Q8R4D5	2026-10-07	EM	3.1	Mus musculus
+9BMP	4646	1	1	Q14204	2025-04-23	EM	3.5	Homo sapiens
+9Z22	4856	1	4	Q8TD43	2026-06-10	EM	2.58	Homo sapiens
+8P4O	4892	3	15	P0A6F5,P0A6F9,P0A817	2024-07-03	EM	3.04	Escherichia coli
+9ZA3	4956	1	12	Q9TU17	2026-01-28	EM	2.4	Ovis aries
+20YY	5157	2	9	A0A2C9WXC2,A0A643ENN9	2026-07-08	EM	2.57	Pseudomonas aeruginosa
+33HM	5188	1	1	E9Q555	2026-09-23	EM	3.1	Mus musculus
+9M6K	5472	1	12	D7RWC6	2025-12-17	EM	3.46	Brochothrix phage NF5
+8WT1	5528	1	8	A0A3L7D5Q2	2024-03-13	X-ray	2.0	Geobacillus stearothermophilus ATCC 12980
+9T9U	5636	1	4	Q69ZE8	2026-02-11	EM	2.61	Mus musculus
+9P3P	5900	1	4	S5UH55	2026-01-07	EM	3.0	Danio rerio
+9X3V	6000	1	16	A0A085S3I0	2026-10-14	EM	3.1	Vibrio cholerae
+37BQ	6130	3	15	P07868,P07869,P07870	2026-09-30	EM	2.02	Bacillus subtilis subsp. subtilis str. 168
+8J6V	6132	1	12	P16639	2023-06-07	X-ray	3.4	Saccharomyces cerevisiae
+8USP	6192	1	6	P40469	2023-12-27	EM	3.3	Saccharomyces cerevisiae S288C
+8UB4	6301	3	10	P25694,P34223	2024-11-06	EM	2.9	Saccharomyces cerevisiae

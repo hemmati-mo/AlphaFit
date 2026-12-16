@@ -14,8 +14,10 @@ from collections.abc import Callable
 
 from alphafold3.common import base_config
 from alphafold3.model import feat_batch
+from alphafold3.model import lpaf
 from alphafold3.model import model_config
 from alphafold3.model.components import haiku_modules as hm
+from alphafold3.model.components import mapping
 from alphafold3.model.components import utils
 from alphafold3.model.network import atom_cross_attention
 from alphafold3.model.network import diffusion_transformer
@@ -132,21 +134,10 @@ class DiffusionHead(hk.Module):
     super().__init__(name=name)
 
   @hk.transparent
-  def _conditioning(
-      self,
-      batch: feat_batch.Batch,
-      embeddings: dict[str, jnp.ndarray],
-      noise_level: jnp.ndarray,
-      use_conditioning: bool,
-  ) -> tuple[jnp.ndarray, jnp.ndarray]:
-    single_embedding = use_conditioning * embeddings['single']
-    pair_embedding = use_conditioning * embeddings['pair']
-
-    rel_features = featurization.create_relative_encoding(
-        seq_features=batch.token_features,
-        max_relative_idx=32,
-        max_relative_chain=2,
-    ).astype(pair_embedding.dtype)
+  def _pair_cond_from_features(
+      self, pair_embedding: jnp.ndarray, rel_features: jnp.ndarray
+  ) -> jnp.ndarray:
+    """Per-pair conditioning MLP (works on any block of rows)."""
     features_2d = jnp.concatenate([pair_embedding, rel_features], axis=-1)
     pair_cond = hm.Linear(
         self.config.conditioning.pair_channel,
@@ -164,6 +155,98 @@ class DiffusionHead(hk.Module):
       pair_cond += diffusion_transformer.transition_block(
           pair_cond, 2, self.global_config, name=f'pair_transition_{idx}'
       )
+    return pair_cond
+
+  @hk.transparent
+  def _precompute_pair_conditioning(
+      self,
+      batch: feat_batch.Batch,
+      embeddings: dict[str, jnp.ndarray],
+      use_conditioning: bool,
+      rows_start=None,
+  ) -> dict[str, jnp.ndarray]:
+    """AlphaFit P1b: pair conditioning computed once, in row chunks.
+
+    With `rows_start`, embeddings['pair'] is the row block [rows_start,
+    rows_start + R) of the trunk pair and the matching rows are returned
+    (op-level executor: trunk pair streamed from host memory).
+
+    The pair conditioning only depends on the trunk pair embedding and the
+    token features, not on the noise level or the noisy positions. Returns the
+    two per-pair tensors the denoiser consumes:
+      transformer_pair_act: LayerNorm(pair_cond)  [N, N, 128] f32
+      atom_trunk_pair_cond: embed_trunk_pair_cond(pair_cond) [N, N, 16] f32
+    """
+    with utils.bfloat16_context():
+      # Cast/scale per row block inside rows_fn (no full f32 copy).
+      pair_embedding = embeddings['pair']
+      tf = batch.token_features
+      right = {
+          'token_index': tf.token_index,
+          'residue_index': tf.residue_index,
+          'asym_id': tf.asym_id,
+          'entity_id': tf.entity_id,
+          'sym_id': tf.sym_id,
+      }
+      transformer = diffusion_transformer.Transformer(
+          self.config.transformer, self.global_config
+      )
+
+      def rows_fn(pair_rows, left):
+        if pair_rows.dtype == jnp.bfloat16:
+          pair_rows = pair_rows.astype(jnp.float32)
+        pair_rows = use_conditioning * pair_rows
+        rel_features = featurization.create_relative_encoding_rows(
+            left, right, max_relative_idx=32, max_relative_chain=2
+        ).astype(pair_rows.dtype)
+        pair_cond = self._pair_cond_from_features(pair_rows, rel_features)
+        pair_cond = jnp.asarray(pair_cond, dtype=jnp.float32)
+        transformer_pair_act = transformer(
+            None, None, None, pair_cond, pair_norm_only=True
+        )
+        atom_trunk_pair_cond = atom_cross_attention.embed_trunk_pair_cond(
+            pair_cond, self.config, self.global_config, name='diffusion'
+        )
+        return transformer_pair_act, atom_trunk_pair_cond
+
+      left = right
+      if rows_start is not None:
+        r = pair_embedding.shape[0]
+        left = jax.tree.map(
+            lambda a: jax.lax.dynamic_slice_in_dim(a, rows_start, r, 0), right)
+      transformer_pair_act, atom_trunk_pair_cond = mapping.sharded_apply(
+          rows_fn, lpaf.DIFF_COND_CHUNK, in_axes=(0, 0), out_axes=0
+      )(pair_embedding, left)
+    return {
+        'transformer_pair_act': transformer_pair_act,
+        'atom_trunk_pair_cond': atom_trunk_pair_cond,
+    }
+
+  @hk.transparent
+  def _conditioning(
+      self,
+      batch: feat_batch.Batch,
+      embeddings: dict[str, jnp.ndarray],
+      noise_level: jnp.ndarray,
+      use_conditioning: bool,
+      skip_pair: bool = False,
+  ) -> tuple[jnp.ndarray, jnp.ndarray | None]:
+    single_embedding = use_conditioning * embeddings['single']
+    if skip_pair:
+      pair_cond = None
+    else:
+      pair_embedding = embeddings['pair']
+      if pair_embedding.dtype == jnp.bfloat16:
+        # AlphaFit P1a: stock receives the (bf16-exact) pair as float32.
+        pair_embedding = pair_embedding.astype(jnp.float32)
+      pair_embedding = use_conditioning * pair_embedding
+
+      rel_features = featurization.create_relative_encoding(
+          seq_features=batch.token_features,
+          max_relative_idx=32,
+          max_relative_chain=2,
+      ).astype(pair_embedding.dtype)
+      pair_cond = self._pair_cond_from_features(pair_embedding, rel_features)
 
     target_feat = embeddings['target_feat']
     features_1d = jnp.concatenate([single_embedding, target_feat], axis=-1)
@@ -208,7 +291,33 @@ class DiffusionHead(hk.Module):
       batch: feat_batch.Batch,
       embeddings: dict[str, jnp.ndarray],
       use_conditioning: bool,
+      pair_pre: dict[str, jnp.ndarray] | None = None,
+      precompute_pair_only: bool = False,
+      rows_start=None,
+      precompute_atom_only: bool = False,
   ) -> jnp.ndarray:
+    if precompute_atom_only:
+      # AlphaFit P1p: atom transformer pair logits (encoder, decoder) from the
+      # position-independent atom pair conditioning, computed once.
+      with utils.bfloat16_context():
+        enc_logits, dec_logits = atom_cross_attention.atom_cross_att_encoder(
+            token_atoms_act=None,
+            trunk_single_cond=embeddings['single'],
+            trunk_pair_cond=None,
+            config=self.config,
+            global_config=self.global_config,
+            batch=batch,
+            name='diffusion',
+            trunk_pair_cond_embedded=pair_pre['atom_trunk_pair_cond'],
+            pair_logits_only=True,
+        )
+      return {'atom_enc_logits': enc_logits, 'atom_dec_logits': dec_logits}
+    if precompute_pair_only:
+      # AlphaFit P1b: routed through __call__ so parameter names match stock.
+      return self._precompute_pair_conditioning(
+          batch=batch, embeddings=embeddings, use_conditioning=use_conditioning,
+          rows_start=rows_start,
+      )
 
     with utils.bfloat16_context():
       # Get conditioning
@@ -217,6 +326,7 @@ class DiffusionHead(hk.Module):
           embeddings=embeddings,
           noise_level=noise_level,
           use_conditioning=use_conditioning,
+          skip_pair=pair_pre is not None,
       )
 
       # Extract features
@@ -235,6 +345,15 @@ class DiffusionHead(hk.Module):
           global_config=self.global_config,
           batch=batch,
           name='diffusion',
+          trunk_pair_cond_embedded=(
+              None if pair_pre is None or 'atom_trunk_pair_cond' not in pair_pre
+              else pair_pre['atom_trunk_pair_cond']
+          ),
+          atom_pair_logits=(
+              (pair_pre['atom_enc_logits'], pair_pre['atom_dec_logits'])
+              if pair_pre is not None and 'atom_enc_logits' in pair_pre
+              else None
+          ),
       )
       act = enc.token_act
 
@@ -257,7 +376,8 @@ class DiffusionHead(hk.Module):
 
       act = jnp.asarray(act, dtype=jnp.float32)
       trunk_single_cond = jnp.asarray(trunk_single_cond, dtype=jnp.float32)
-      trunk_pair_cond = jnp.asarray(trunk_pair_cond, dtype=jnp.float32)
+      if trunk_pair_cond is not None:
+        trunk_pair_cond = jnp.asarray(trunk_pair_cond, dtype=jnp.float32)
       sequence_mask = jnp.asarray(sequence_mask, dtype=jnp.float32)
 
       transformer = diffusion_transformer.Transformer(
@@ -268,6 +388,9 @@ class DiffusionHead(hk.Module):
           single_cond=trunk_single_cond,
           mask=sequence_mask,
           pair_cond=trunk_pair_cond,
+          pair_act=(
+              None if pair_pre is None else pair_pre['transformer_pair_act']
+          ),
       )
       act = hm.LayerNorm(
           use_fast_variance=False, create_offset=False, name='output_norm'
@@ -363,8 +486,22 @@ def sample(
   apply_denoising_step = hk.vmap(
       apply_denoising_step, in_axes=(0, None), split_rng=(not hk.running_init())
   )
-  result, _ = hk.scan(apply_denoising_step, init, noise_levels[1:], unroll=4)
-  _, positions_out, _ = result
+  shard = lpaf.DIFF_SAMPLE_SHARD
+  if shard and shard < num_samples:
+    # AlphaFit: samples denoised in groups of `shard`, one group after the
+    # other (each sample keeps its own keys and initial noise; only how many
+    # samples share the atom-level activations changes).
+    outs = []
+    for s0 in range(0, num_samples, shard):
+      grp = jax.tree.map(
+          lambda x, s0=s0: x[s0:min(s0 + shard, num_samples)], init)
+      result, _ = hk.scan(apply_denoising_step, grp, noise_levels[1:],
+                          unroll=4)
+      outs.append(result[1])
+    positions_out = jnp.concatenate(outs, axis=0)
+  else:
+    result, _ = hk.scan(apply_denoising_step, init, noise_levels[1:], unroll=4)
+    _, positions_out, _ = result
 
   final_dense_atom_mask = jnp.tile(mask[None], (num_samples, 1, 1))
 

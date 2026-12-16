@@ -61,8 +61,10 @@ RUN build_data
 # ENV XLA_FLAGS="--xla_disable_hlo_passes=custom-kernel-fusion-rewriter"
 # (no need to disable gemm in that case as it is not supported for such GPU).
 ENV XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
-# Memory settings used for folding up to 5,120 tokens on A100 80 GB.
-ENV XLA_PYTHON_CLIENT_PREALLOCATE=true
-ENV XLA_CLIENT_MEM_FRACTION=0.95
+# AlphaFit: no preallocation and the platform allocator, so that the memory
+# planner can measure the GPU memory that is actually available; fast mode on.
+ENV XLA_PYTHON_CLIENT_PREALLOCATE=false
+ENV XLA_PYTHON_CLIENT_ALLOCATOR=platform
+ENV LPAF_MODE=fast
 
 CMD ["python3", "run_alphafold.py"]

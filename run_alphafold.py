@@ -24,6 +24,7 @@ import csv
 import dataclasses
 import datetime
 import functools
+import json
 import multiprocessing
 import os
 import pathlib
@@ -308,6 +309,30 @@ def make_model_config(
   config.num_recycles = num_recycles
   config.return_embeddings = return_embeddings
   config.return_distogram = return_distogram
+  # AlphaFit: opt-in config overrides via env (no effect when unset).
+  shard_spec = os.environ.get('LPAF_PAIR_TRANSITION_SHARD_SPEC')
+  if shard_spec:
+    config.global_config.pair_transition_shard_spec = tuple(
+        tuple(x) for x in json.loads(shard_spec)
+    )
+  attn_chunk = os.environ.get('LPAF_PAIR_ATTENTION_CHUNK_SIZE')
+  if attn_chunk:
+    config.global_config.pair_attention_chunk_size = tuple(
+        tuple(x) for x in json.loads(attn_chunk)
+    )
+  print(
+      'LPAF global_config:'
+      f' pair_transition_shard_spec={config.global_config.pair_transition_shard_spec}'
+      f' pair_attention_chunk_size={config.global_config.pair_attention_chunk_size}'
+      f' flash={config.global_config.flash_attention_implementation}'
+      f' bfloat16={config.global_config.bfloat16}',
+      flush=True,
+  )
+  try:
+    from alphafold3.model import lpaf  # pylint: disable=g-import-not-at-top
+    print(f'LPAF flags: {lpaf.summary()}', flush=True)
+  except ImportError:
+    print('LPAF flags: stock tree (no lpaf module)', flush=True)
   return config
 
 
@@ -343,6 +368,327 @@ class ModelRunner:
         jax.jit(forward_fn.apply, device=self._device), self.model_params
     )
 
+  def _stage_fn(self, stage: str):
+    """AlphaFit: jitted apply of one model stage (trunk/diffusion/heads)."""
+    cfg = self._model_config
+    if stage == 'trunk':
+      fn = hk.transform(lambda b: model.Model(cfg)(b, stage='trunk'))
+    elif stage in ('diffusion', 'diffusion_pre'):
+      fn = hk.transform(
+          lambda b, e: model.Model(cfg)(b, stage=stage, stage_inputs=e)
+      )
+    elif stage == 'heads':
+      fn = hk.transform(
+          lambda b, e, smp: model.Model(cfg)(
+              b, stage='heads', stage_inputs=(e, smp)
+          )
+      )
+    else:
+      raise ValueError(stage)
+    return fn.apply
+
+  def _run_trunk_executor(self, batch, rng_key, compile_only):
+    """AlphaFit: trunk stage via the op-level executor (LPAF_EXECUTOR=1).
+
+    LPAF_EXEC_COMPARE=1 also runs the single-program trunk stage and compares
+    the trunk outputs and the diffusion key bit for bit (validation only).
+    """
+    from alphafold3.model import lpaf_executor  # pylint: disable=g-import-not-at-top
+
+    ex = lpaf_executor.TrunkExecutor(
+        self._model_config, self.model_params, self._device,
+        compile_only=compile_only,
+    )
+    t0 = time.time()
+    embeddings, diffusion_key = ex.run(batch, rng_key)
+    if not compile_only:
+      jax.block_until_ready(embeddings)
+      print(f'LPAF stage trunk execute took {time.time() - t0:.2f} seconds.'
+            ' (executor)', flush=True)
+    if os.environ.get('LPAF_EXEC_COMPARE') and not compile_only:
+      host = jax.device_get((embeddings, diffusion_key))
+      ref_fn = jax.jit(self._stage_fn('trunk'), device=self._device)
+      ref_emb, ref_key = jax.device_get(ref_fn(self.model_params, rng_key, batch))
+      for k in ('pair', 'single', 'target_feat'):
+        a = np.asarray(ref_emb[k], np.float32)
+        b = np.asarray(host[0][k], np.float32)
+        print(f'LPAF exec compare {k}: bit-identical='
+              f'{np.mean(a == b) * 100:.4f}% max|d|={np.abs(a - b).max():.3e}'
+              f' dtype ref={ref_emb[k].dtype} exec={host[0][k].dtype}',
+              flush=True)
+      same_key = bool(np.array_equal(np.asarray(ref_key), np.asarray(host[1])))
+      print(f'LPAF exec compare diffusion_key equal={same_key}', flush=True)
+      if not same_key:
+        keys = hk.transform(
+            lambda: [hk.next_rng_key() for _ in range(400)]).apply({}, rng_key)
+        hits = [i for i, k in enumerate(keys)
+                if np.array_equal(np.asarray(k), np.asarray(ref_key))]
+        print(f'LPAF exec compare: stock diffusion key = pop index {hits}',
+              flush=True)
+      bad = not same_key or any(
+          not np.array_equal(np.asarray(ref_emb[k]), np.asarray(host[0][k]))
+          for k in ('pair', 'single', 'target_feat'))
+      del ref_emb
+      if bad and os.environ.get('LPAF_EXEC_COMPARE_STRICT'):
+        raise RuntimeError('LPAF executor trunk differs from single program')
+    return embeddings, diffusion_key
+
+  def _run_heads_executor(self, batch, rng_key, embeddings, host_pair,
+                          samples, compile_only):
+    """AlphaFit: heads stage via the op-level executor."""
+    from alphafold3.model import lpaf_executor  # pylint: disable=g-import-not-at-top
+
+    ex = lpaf_executor.HeadsExecutor(
+        self._model_config, self.model_params, self._device,
+        compile_only=compile_only,
+    )
+    t0 = time.time()
+    out = ex.run(batch, embeddings, host_pair, samples)
+    if compile_only:
+      return out
+    jax.block_until_ready(out)
+    print(f'LPAF stage heads execute took {time.time() - t0:.2f} seconds.'
+          ' (executor)', flush=True)
+    if os.environ.get('LPAF_EXEC_COMPARE'):
+      host = jax.device_get(out)
+      ref_fn = jax.jit(self._stage_fn('heads'), device=self._device)
+      emb = dict(embeddings, pair=jax.device_put(host_pair, self._device))
+      ref = jax.device_get(ref_fn(self.model_params, rng_key, batch, emb,
+                                  samples))
+      del emb
+      flat_ref = jax.tree_util.tree_flatten_with_path(ref)[0]
+      flat_out = dict(jax.tree_util.tree_flatten_with_path(host)[0])
+      n_same = 0
+      for path, a in flat_ref:
+        b = flat_out.get(path)
+        if b is None:
+          print(f'LPAF exec compare heads MISSING {path}', flush=True)
+          continue
+        a = np.asarray(a)
+        b = np.asarray(b)
+        if a.shape == b.shape and np.array_equal(a, b):
+          n_same += 1
+        else:
+          d = (np.abs(a.astype(np.float64) - b.astype(np.float64)).max()
+               if a.shape == b.shape else 'shape')
+          print(f'LPAF exec compare heads DIFF {jax.tree_util.keystr(path)}'
+                f' max|d|={d}', flush=True)
+      print(f'LPAF exec compare heads: {n_same}/{len(flat_ref)} outputs'
+            ' bit-identical', flush=True)
+    return out
+
+  def _run_auto(self, batch, rng_key):
+    """AlphaFit LPAF_AUTO=1: pick the execution plan from the free memory.
+
+    1. The unchanged stock program, if its XLA memory analysis fits the
+       device budget (identical program and results to stock AF3).
+    2. Otherwise the patched staged path (op-level executor), each program
+       compiled at the lowest blocking level that fits (lpaf_plan).
+    LPAF_AUTO_PREFER=patched skips step 1.
+    """
+    from alphafold3.model import lpaf  # pylint: disable=g-import-not-at-top
+    from alphafold3.model import lpaf_plan  # pylint: disable=g-import-not-at-top
+    gib = 2**30
+    compile_only = bool(os.environ.get('LPAF_COMPILE_ONLY'))
+    budget = lpaf_plan.Budget(self._device)
+    lpaf_plan.BUDGET = budget
+    n = int(batch['token_index'].shape[-1])
+    # The stock program needs well over this many bytes per token pair
+    # (measured 3.3-6.5 kB); skip its compile when it clearly cannot fit.
+    coef = float(os.environ.get('LPAF_AUTO_STOCK_MIN_BYTES', 2500))
+    prefer = os.environ.get('LPAF_AUTO_PREFER', 'stock').strip()
+    if prefer == 'stock' and coef * n * n <= budget.bytes:
+      lpaf.apply_preset('stock')
+      jax.clear_caches()
+      t0 = time.time()
+      compiled = self._model.func.lower(
+          self.model_params, rng_key, batch).compile()
+      temp, _, out_b, alias = lpaf_plan.program_bytes(compiled)
+      need = lpaf_plan.live_bytes(self._device) + temp + out_b - alias
+      fits = need <= budget.bytes
+      print(f'LPAF auto: {n} tokens; stock program needs {need / gib:.2f} GiB'
+            f' of {budget.bytes / gib:.2f} GiB -> '
+            f'{"stock" if fits else "patched"}'
+            f' (compile {time.time() - t0:.1f} s)', flush=True)
+      if fits:
+        ma = compiled.memory_analysis()
+        print('LPAF memory_analysis:'
+              f' temp_size_in_bytes={ma.temp_size_in_bytes}'
+              f' argument_size_in_bytes={ma.argument_size_in_bytes}'
+              f' output_size_in_bytes={ma.output_size_in_bytes}'
+              f' alias_size_in_bytes={ma.alias_size_in_bytes}', flush=True)
+        if compile_only:
+          print('LPAF compile-only mode: exiting before execution.',
+                flush=True)
+          raise SystemExit(0)
+        t0 = time.time()
+        result = compiled(self.model_params, rng_key, batch)
+        jax.block_until_ready(result)
+        print(f'LPAF execute took {time.time() - t0:.2f} seconds. (auto:'
+              ' stock)', flush=True)
+        return result
+      del compiled
+    else:
+      print(f'LPAF auto: {n} tokens; stock program skipped (prefer={prefer},'
+            f' estimate >= {coef * n * n / gib:.2f} GiB of'
+            f' {budget.bytes / gib:.2f} GiB)', flush=True)
+    lpaf.apply_preset('patched')
+    jax.clear_caches()
+    print(f'LPAF auto: patched plan; flags: {lpaf.summary()}', flush=True)
+    return self._run_staged(batch, rng_key, split=True, executor='auto')
+
+  def _run_staged(self, batch, rng_key, split=None, executor=None):
+    """AlphaFit: run trunk, diffusion and heads as separate XLA programs.
+
+    Each program gets its own temporary buffer, released before the next one
+    runs; only the trunk embeddings and the samples are passed between them.
+    All stages use the same rng, consuming keys in the stock order.
+
+    split: diffusion split into pair-conditioning precompute and sampling, the
+      trunk pair waiting in host memory during sampling (default: env
+      LPAF_STAGED=2).
+    executor: True = op-level executor for trunk / streamed precompute /
+      heads; False = one program per stage; 'auto' = per stage, the single
+      program if it fits the device budget at a low blocking level, else the
+      executor variant (default: env LPAF_EXECUTOR).
+    """
+    from alphafold3.model import lpaf_plan  # pylint: disable=g-import-not-at-top
+    compile_only = bool(os.environ.get('LPAF_COMPILE_ONLY'))
+    if split is None:
+      split = os.environ.get('LPAF_STAGED', '').strip() == '2'
+    if executor is None:
+      executor = bool(os.environ.get('LPAF_EXECUTOR'))
+    stages = (('trunk', 'diffusion_pre', 'diffusion', 'heads') if split
+              else ('trunk', 'diffusion', 'heads'))
+    params = self.model_params
+    n = int(batch['token_index'].shape[-1])
+    gib = 2**30
+
+    def compile_stage(stage, extra, max_level=None, must_fit=False):
+      """(compiled, level) of a single-program stage; None if must_fit and it
+      does not fit the budget."""
+      t0 = time.time()
+      compiled, level = lpaf_plan.compile_fit(
+          f'stage {stage}',
+          lambda: jax.jit(self._stage_fn(stage), device=self._device).lower(
+              params, rng_key, batch, *extra).compile(),
+          extra, max_level=max_level)
+      ma = compiled.memory_analysis()
+      print(
+          f'LPAF stage {stage} compile took {time.time() - t0:.2f} seconds;'
+          f' memory_analysis: temp_size_in_bytes={ma.temp_size_in_bytes}'
+          f' argument_size_in_bytes={ma.argument_size_in_bytes}'
+          f' output_size_in_bytes={ma.output_size_in_bytes}'
+          f' alias_size_in_bytes={ma.alias_size_in_bytes} level={level}'
+          f'{"" if lpaf_plan.LAST_FITS else " (does not fit)"}',
+          flush=True,
+      )
+      if must_fit and not lpaf_plan.LAST_FITS:
+        return None
+      return compiled, level
+
+    def run_stage(stage, compiled, extra):
+      if compile_only:
+        return jax.eval_shape(self._stage_fn(stage), params, rng_key, batch,
+                              *extra)
+      t0 = time.time()
+      out = compiled(params, rng_key, batch, *extra)
+      jax.block_until_ready(out)
+      print(f'LPAF stage {stage} execute took {time.time() - t0:.2f} seconds.',
+            flush=True)
+      return out
+
+    def single_first(stage, extra, min_bytes_per_pair):
+      """'auto': the single program if it fits at level <= 1, else None. A
+      cheap lower bound skips the compile when it clearly cannot fit."""
+      budget = lpaf_plan.BUDGET
+      if budget is not None and min_bytes_per_pair * n * n > budget.bytes:
+        print(f'LPAF auto: {stage} single program skipped (needs >='
+              f' {min_bytes_per_pair * n * n / gib:.2f} GiB)', flush=True)
+        return None
+      return compile_stage(stage, extra, max_level=1, must_fit=True)
+
+    # ---------------------------------------------------------------- trunk
+    got = None
+    if executor == 'auto':
+      got = single_first('trunk', (), 1024)
+    if got is not None or executor is False:
+      compiled, _ = got or compile_stage('trunk', ())
+      embeddings, diffusion_key = run_stage('trunk', compiled, ())
+    else:
+      embeddings, diffusion_key = self._run_trunk_executor(
+          batch, rng_key, compile_only)
+    if not split:
+      extra = ((embeddings, diffusion_key),)
+      compiled, _ = compile_stage('diffusion', extra)
+      samples = run_stage('diffusion', compiled, extra)
+      extra = (embeddings, samples)
+      compiled, _ = compile_stage('heads', extra)
+      out = run_stage('heads', compiled, extra)
+      if compile_only:
+        print('LPAF compile-only mode: exiting before execution.', flush=True)
+        raise SystemExit(0)
+      return out
+
+    # -------------------------------------------- diffusion pair precompute
+    def park_pair():
+      """The trunk pair waits in host memory (exact copy) until the heads."""
+      if compile_only:
+        return embeddings['pair']
+      host = jax.device_get(embeddings['pair'])
+      embeddings['pair'].delete()
+      return host
+
+    no_pair = {k: v for k, v in embeddings.items() if k != 'pair'}
+    got = None
+    if executor == 'auto':
+      got = single_first('diffusion_pre', (embeddings,), 640)
+    if got is not None or executor is False:
+      compiled, _ = got or compile_stage('diffusion_pre', (embeddings,))
+      pair_pre = run_stage('diffusion_pre', compiled, (embeddings,))
+      host_pair = park_pair()
+    else:
+      from alphafold3.model import lpaf_executor  # pylint: disable=g-import-not-at-top
+      t0 = time.time()
+      host_pair = park_pair()
+      pair_pre = lpaf_executor.diffusion_pre_streamed(
+          self._model_config, params, self._device, batch, host_pair,
+          compile_only)
+      pair_pre = lpaf_executor.diffusion_pre_atom(
+          self._model_config, params, self._device, batch, no_pair,
+          pair_pre, compile_only)
+      if not compile_only:
+        jax.block_until_ready(pair_pre)
+        print(f'LPAF stage diffusion_pre execute took {time.time() - t0:.2f}'
+              ' seconds. (executor, streamed)', flush=True)
+
+    # ------------------------------------------------------------ diffusion
+    extra = ((no_pair, diffusion_key, pair_pre),)
+    compiled, _ = compile_stage('diffusion', extra)
+    samples = run_stage('diffusion', compiled, extra)
+    del pair_pre, extra, compiled
+
+    # ---------------------------------------------------------------- heads
+    pair_spec = jax.ShapeDtypeStruct(host_pair.shape, host_pair.dtype)
+    got = None
+    if executor == 'auto':
+      got = single_first('heads', (dict(no_pair, pair=pair_spec), samples), 0)
+    if got is not None or executor is False:
+      if compile_only:
+        emb = dict(no_pair, pair=pair_spec)
+      else:
+        emb = dict(no_pair, pair=jax.device_put(host_pair, self._device))
+        del host_pair
+      compiled, _ = got or compile_stage('heads', (emb, samples))
+      out = run_stage('heads', compiled, (emb, samples))
+    else:
+      out = self._run_heads_executor(
+          batch, rng_key, no_pair, host_pair, samples, compile_only)
+    if compile_only:
+      print('LPAF compile-only mode: exiting before execution.', flush=True)
+      raise SystemExit(0)
+    return out
+
   def run_inference(
       self, featurised_example: features.BatchDict, rng_key: jnp.ndarray
   ) -> model.ModelResult:
@@ -354,7 +700,58 @@ class ModelRunner:
         self._device,
     )
 
-    result = self._model(rng_key, featurised_example)
+    from alphafold3.model import lpaf  # pylint: disable=g-import-not-at-top
+    if lpaf.AUTO:
+      result = self._run_auto(featurised_example, rng_key)
+    elif lpaf.MODE == 'exact' and lpaf.EXACT_STAGED:
+      # Stock programs, run as three stages (trunk, diffusion, heads): bitwise
+      # identical to the single stock program (verified on A100, H200) and
+      # needs less memory at once, so less paging under unified memory.
+      result = self._run_staged(featurised_example, rng_key, split=False,
+                                executor=False)
+    elif lpaf.MODE == 'manual' and os.environ.get('LPAF_STAGED'):
+      result = self._run_staged(featurised_example, rng_key)
+    elif os.environ.get('LPAF_AOT_COMPILE'):
+      # AlphaFit: time compilation separately from execution (same program).
+      jitted = self._model.func
+      t0 = time.time()
+      compiled = jitted.lower(
+          self.model_params, rng_key, featurised_example
+      ).compile()
+      print(f'LPAF compile took {time.time() - t0:.2f} seconds.', flush=True)
+      try:
+        ma = compiled.memory_analysis()
+        print(
+            'LPAF memory_analysis:'
+            f' temp_size_in_bytes={ma.temp_size_in_bytes}'
+            f' argument_size_in_bytes={ma.argument_size_in_bytes}'
+            f' output_size_in_bytes={ma.output_size_in_bytes}'
+            f' alias_size_in_bytes={ma.alias_size_in_bytes}'
+            f' generated_code_size_in_bytes={ma.generated_code_size_in_bytes}',
+            flush=True,
+        )
+      except Exception as e:  # pylint: disable=broad-except
+        print(f'LPAF memory_analysis unavailable: {e}', flush=True)
+      if os.environ.get('LPAF_COMPILE_ONLY'):
+        print('LPAF compile-only mode: exiting before execution.', flush=True)
+        raise SystemExit(0)
+      t0 = time.time()
+      result = compiled(self.model_params, rng_key, featurised_example)
+      jax.block_until_ready(result)
+      print(f'LPAF execute took {time.time() - t0:.2f} seconds.', flush=True)
+    else:
+      result = self._model(rng_key, featurised_example)
+    try:
+      stats = self._device.memory_stats() or {}
+      print(
+          'LPAF device_memory_stats:'
+          f" peak_bytes_in_use={stats.get('peak_bytes_in_use', 'NA')}"
+          f" bytes_limit={stats.get('bytes_limit', 'NA')}"
+          f" largest_alloc_size={stats.get('largest_alloc_size', 'NA')}",
+          flush=True,
+      )
+    except Exception as e:  # pylint: disable=broad-except
+      print(f'LPAF device_memory_stats unavailable: {e}', flush=True)
     result = jax.tree.map(np.asarray, result)
     result = jax.tree.map(
         lambda x: x.astype(jnp.float32) if x.dtype == jnp.bfloat16 else x,
@@ -716,6 +1113,18 @@ def process_fold_input(
 
 
 def main(_):
+  # AlphaFit run mode (see alphafold3/model/lpaf.py); must be set up before
+  # the GPU backend starts. Explicit environment settings win.
+  from alphafold3.model import lpaf  # pylint: disable=g-import-not-at-top
+  from alphafold3.model import lpaf_plan  # pylint: disable=g-import-not-at-top
+  print(f'LPAF mode: {lpaf.MODE}', flush=True)
+  if lpaf.MODE == 'exact' and _RUN_INFERENCE.value:
+    lpaf_plan.setup_exact_unified_memory(_GPU_DEVICE.value)
+  elif lpaf.MODE == 'fast':
+    # The planner measures free device memory and needs freed buffers
+    # returned to the driver: no pool, no preallocation.
+    os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+    os.environ.setdefault('XLA_PYTHON_CLIENT_ALLOCATOR', 'platform')
   if _JAX_COMPILATION_CACHE_DIR.value is not None:
     jax.config.update(
         'jax_compilation_cache_dir', _JAX_COMPILATION_CACHE_DIR.value

@@ -249,6 +249,87 @@ def create_relative_encoding(
   return jnp.concatenate(rel_feats, axis=-1)
 
 
+def create_relative_encoding_rows(
+    left: dict[str, chex.ArrayDevice],
+    right: dict[str, chex.ArrayDevice],
+    max_relative_idx: int,
+    max_relative_chain: int,
+) -> chex.ArrayDevice:
+  """AlphaFit: create_relative_encoding for a block of rows.
+
+  Identical arithmetic to `create_relative_encoding`, but the left (row) token
+  features may be a slice of the right (column) token features, giving the
+  [rows, num_tokens, channels] block of the full encoding.
+
+  Args:
+    left: dict with token_index, residue_index, asym_id, entity_id, sym_id for
+      the rows.
+    right: same keys for all tokens (columns).
+    max_relative_idx: as in create_relative_encoding.
+    max_relative_chain: as in create_relative_encoding.
+
+  Returns:
+    [rows, num_tokens, channels] relative encoding.
+  """
+  rel_feats = []
+  left_asym_id = left['asym_id'][:, None]
+  right_asym_id = right['asym_id'][None, :]
+  left_residue_index = left['residue_index'][:, None]
+  right_residue_index = right['residue_index'][None, :]
+  left_token_index = left['token_index'][:, None]
+  right_token_index = right['token_index'][None, :]
+  left_entity_id = left['entity_id'][:, None]
+  right_entity_id = right['entity_id'][None, :]
+  left_sym_id = left['sym_id'][:, None]
+  right_sym_id = right['sym_id'][None, :]
+
+  offset = left_residue_index - right_residue_index
+  clipped_offset = jnp.clip(
+      offset + max_relative_idx, min=0, max=2 * max_relative_idx
+  )
+  asym_id_same = left_asym_id == right_asym_id
+  final_offset = jnp.where(
+      asym_id_same,
+      clipped_offset,
+      (2 * max_relative_idx + 1) * jnp.ones_like(clipped_offset),
+  )
+  rel_pos = jax.nn.one_hot(final_offset, 2 * max_relative_idx + 2)
+  rel_feats.append(rel_pos)
+
+  token_offset = left_token_index - right_token_index
+  clipped_token_offset = jnp.clip(
+      token_offset + max_relative_idx, min=0, max=2 * max_relative_idx
+  )
+  residue_same = (left_asym_id == right_asym_id) & (
+      left_residue_index == right_residue_index
+  )
+  final_token_offset = jnp.where(
+      residue_same,
+      clipped_token_offset,
+      (2 * max_relative_idx + 1) * jnp.ones_like(clipped_token_offset),
+  )
+  rel_token = jax.nn.one_hot(final_token_offset, 2 * max_relative_idx + 2)
+  rel_feats.append(rel_token)
+
+  entity_id_same = left_entity_id == right_entity_id
+  rel_feats.append(entity_id_same.astype(rel_pos.dtype)[..., None])
+
+  rel_sym_id = left_sym_id - right_sym_id
+  max_rel_chain = max_relative_chain
+  clipped_rel_chain = jnp.clip(
+      rel_sym_id + max_rel_chain, min=0, max=2 * max_rel_chain
+  )
+  final_rel_chain = jnp.where(
+      entity_id_same,
+      clipped_rel_chain,
+      (2 * max_rel_chain + 1) * jnp.ones_like(clipped_rel_chain),
+  )
+  rel_chain = jax.nn.one_hot(final_rel_chain, 2 * max_relative_chain + 2)
+  rel_feats.append(rel_chain)
+
+  return jnp.concatenate(rel_feats, axis=-1)
+
+
 def shuffle_msa(
     key: jax.Array, msa: features.MSA
 ) -> tuple[features.MSA, jax.Array]:
