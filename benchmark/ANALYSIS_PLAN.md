@@ -105,3 +105,11 @@ same scenario and GPU are not run. Failed runs for other reasons are retried up 
   balanced per group and size bin; unified memory with one seed (it reproduces original AF3, so one seed
   serves as same-GPU reference and runtime measurement); AlphaFit on 141 GB as an identity check only;
   added checks (unified-memory identity above 3,072 tokens, forced memory-saving path on 40 GB, repeats).
+- 2026-12-08, after the phase-1 (protein) predictions had been run and inspected: the agreement analyses
+  exclude every complex for which original AF3's own predictions differ in chain arrangement (top-ranked
+  models of different seeds on one GPU, the same seeds on two GPUs, or samples and seeds of the
+  unified-memory reference runs). Two predictions differ in arrangement when, after optimal mapping of
+  identical chains, the whole-complex Cα RMSD exceeds 5 Å and three times the RMSD of the worst-matching
+  single chain. 15 of 40 complexes are excluded. Reason: for these complexes a difference between AlphaFit
+  and AF3 cannot be told apart from AF3's own variation. The rule uses original AF3's outputs only. Capacity,
+  runtime and byte-identity analyses keep all targets.

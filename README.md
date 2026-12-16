@@ -18,8 +18,10 @@ and the sampling procedure are unchanged.
 
 *Largest benchmark input (padded tokens) that ran on the GPU alone, without unified memory (8 and 16 GB:
 an A30 with memory held back).
-Predictions agree closely with those of original AlphaFold 3: matched models had median TM-scores of 0.993–0.999,
-higher than between AlphaFold 3's own seeds (see the [paper](#citing-alphafit)).*
+Inputs that fit run the unmodified AlphaFold 3 program, with byte-identical outputs. Above the original limits,
+predictions agree closely with those of original AlphaFold 3: matched models had median TM-scores of 0.993–0.999,
+higher than between AlphaFold 3's own seeds, for targets on which AlphaFold 3 reproduces its own chain arrangement
+(see the [paper](#citing-alphafit)).*
 
 > [!IMPORTANT]
 > **AlphaFit does not include the AlphaFold 3 model parameters, and cannot be used without them.**
@@ -258,7 +260,7 @@ Planning compiles each stage once per seed, which adds a few minutes to large in
 
 | Variable | Values | Meaning |
 | --- | --- | --- |
-| `LPAF_MODE` | `fast` (default) | Run the unmodified program if it fits; otherwise the memory-adaptive path. Outputs are equivalent to AlphaFold 3 (within the differences seen between GPU types), not bit-identical. |
+| `LPAF_MODE` | `fast` (default) | Run the unmodified program if the planner predicts it fits (outputs byte-identical to AlphaFold 3); otherwise the memory-adaptive path, whose outputs closely match AlphaFold 3's but are not bit-identical. |
 | `LPAF_MEM_MARGIN_GIB` | number | Safety margin left free on the GPU (default 0.25 GiB + 3% of the GPU memory available to AlphaFit). Increase it if another process on the same GPU grows during a run. |
 | `LPAF_AUTO_MAX_LEVEL` | 0–5 | Highest blocking level the planner may use (default 5). |
 | `LPAF_AUTO_PREFER` | `stock` (default), `patched` | `patched` skips the unmodified program even when it fits (used for benchmarking). |
@@ -282,10 +284,11 @@ LPAF_STOCK_STAGES=trunk,heads python run_alphafold.py --json_path=... --output_d
   conditioning + sampling need similar memory, so the full gain in input size needs all stages on.
 - With `cond` off, the conditioning is computed inside the sampling stage, as in AlphaFold 3, and
   the trunk pair stays on the GPU during sampling.
-- With all four stages listed, the output is bit-identical to AlphaFold 3. Only the trunk's block-wise
-  updates change predictions noticeably (by about as much as AlphaFold 3 varies between GPU
-  types); `cond` and smaller sampling blocks change only the last bits, and `heads` changes only the
-  confidence values slightly. Details are in the paper's Supplementary Information.
+- With all four stages listed, the output was bit-identical to AlphaFold 3 in our tests. Only the trunk's
+  block-wise updates change predictions noticeably (median Cα RMSD 0.53 Å from AlphaFold 3 in our tests).
+  `cond` and smaller sampling blocks move coordinates by less than 0.05 Å, but change per-atom confidences
+  slightly and can change which sample ranks first when samples have similar ranking scores; `heads`
+  changes only the confidence values slightly. Details are in the paper's Supplementary Information.
 - Inputs that fit run the unmodified AlphaFold 3 program regardless of this setting. Add
   `LPAF_AUTO_PREFER=patched` to apply it to small inputs as well (testing).
 
@@ -305,7 +308,7 @@ In `fast` mode AlphaFit:
    minus a margin. If XLA's memory analysis of the unmodified program fits, that program runs.
 2. **Splits inference into stages** (trunk, diffusion conditioning, diffusion sampling, confidence
    heads) compiled separately; the trunk pair waits in host memory during diffusion.
-3. **Restructures memory-heavy operations without changing their arithmetic**: in-place residual
+3. **Restructures memory-heavy operations without changing the quantities they compute**: in-place residual
    updates over row blocks, block-wise triangle multiplication, query-chunked attention, diffusion
    conditioning computed once before the 200 denoising steps, and the pair carried in bfloat16.
 4. **Compiles each stage at the coarsest level that fits** (levels 0–5 halve block sizes and process
