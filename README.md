@@ -322,15 +322,21 @@ floating-point operations changes. Details and measurements are in the [paper](#
 
 ## Citing AlphaFit
 
-If you use AlphaFit, please cite our paper and the AlphaFold 3 paper (required by the AlphaFold 3
-terms):
+AlphaFit is described in a preprint:
+[AlphaFit: Memory-efficient AlphaFold 3 for long proteins and complexes on small GPUs](https://www.biorxiv.org/content/10.64898/2026.12.16.774640v1),
+bioRxiv 2026, doi [10.64898/2026.12.16.774640](https://doi.org/10.64898/2026.12.16.774640).
+
+If you use AlphaFit, please cite it and the AlphaFold 3 paper (required by the AlphaFold 3 terms):
 
 ```bibtex
-@misc{hemmati2026alphafit,
+@article{hemmati2026alphafit,
   title   = {{AlphaFit}: Memory-efficient {AlphaFold} 3 for long proteins and complexes on small {GPUs}},
   author  = {Hemmati, Mohammad and Zarringhalam, Kourosh},
+  journal = {bioRxiv},
   year    = {2026},
-  note    = {Manuscript in preparation}
+  doi     = {10.64898/2026.12.16.774640},
+  url     = {https://www.biorxiv.org/content/10.64898/2026.12.16.774640v1},
+  note    = {Preprint}
 }
 
 @article{abramson2024alphafold3,
